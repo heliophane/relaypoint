@@ -1,0 +1,22 @@
+# Rust
+/target/
+**/target/
+Cargo.lock
+
+# macOS SwiftPM & bundles
+macos/.build/
+macos/.swiftpm/
+/dist/
+*.dSYM/
+
+# Windows .NET / WinUI
+windows/**/bin/
+windows/**/obj/
+windows/.vs/
+*.user
+
+# Local runtime & editor files
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
