@@ -1,0 +1,4 @@
+module CRelaypoint {
+    header "relaypoint.h"
+    export *
+}

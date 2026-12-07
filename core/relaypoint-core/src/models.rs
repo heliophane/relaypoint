@@ -1,0 +1,496 @@
+use std::collections::BTreeMap;
+
+use relaypoint_irc::{ActiveBatchSummary, CapPhase, SaslMechanism, StandardReplyLevel};
+use relaypoint_storage::StoredServerConfig;
+use serde::{Deserialize, Serialize};
+
+/// Engine startup configuration passed as JSON to `rp_engine_create`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineConfig {
+    pub db_path: String,
+    #[serde(default = "default_nick_fallback")]
+    pub default_nick: String,
+    #[serde(default)]
+    pub skip_default_seed: bool,
+}
+
+fn default_nick_fallback() -> String {
+    "relayuser".to_string()
+}
+
+/// Persistent server configuration exposed to platform UIs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConfig {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub use_tls: bool,
+    pub verify_tls: bool,
+    pub cert_fingerprint_sha256: Option<String>,
+    pub client_cert_path: Option<String>,
+    pub client_key_path: Option<String>,
+    pub nick: String,
+    pub alt_nick: String,
+    pub username: String,
+    pub realname: String,
+    pub sasl_mechanism: SaslMechanism,
+    pub sasl_username: String,
+    pub sasl_password: String,
+    pub auto_connect: bool,
+    pub auto_join: Vec<String>,
+    pub is_mock: bool,
+}
+
+impl From<StoredServerConfig> for ServerConfig {
+    fn from(s: StoredServerConfig) -> Self {
+        Self {
+            id: s.id,
+            name: s.name,
+            host: s.host,
+            port: s.port,
+            use_tls: s.use_tls,
+            verify_tls: s.verify_tls,
+            cert_fingerprint_sha256: s.cert_fingerprint_sha256,
+            client_cert_path: s.client_cert_path,
+            client_key_path: s.client_key_path,
+            nick: s.nick,
+            alt_nick: s.alt_nick,
+            username: s.username,
+            realname: s.realname,
+            sasl_mechanism: s.sasl_mechanism,
+            sasl_username: s.sasl_username,
+            sasl_password: s.sasl_password,
+            auto_connect: s.auto_connect,
+            auto_join: s.auto_join,
+            is_mock: s.is_mock,
+        }
+    }
+}
+
+impl From<&ServerConfig> for StoredServerConfig {
+    fn from(s: &ServerConfig) -> Self {
+        Self {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            host: s.host.clone(),
+            port: s.port,
+            use_tls: s.use_tls,
+            verify_tls: s.verify_tls,
+            cert_fingerprint_sha256: s.cert_fingerprint_sha256.clone(),
+            client_cert_path: s.client_cert_path.clone(),
+            client_key_path: s.client_key_path.clone(),
+            nick: s.nick.clone(),
+            alt_nick: s.alt_nick.clone(),
+            username: s.username.clone(),
+            realname: s.realname.clone(),
+            sasl_mechanism: s.sasl_mechanism,
+            sasl_username: s.sasl_username.clone(),
+            sasl_password: s.sasl_password.clone(),
+            auto_connect: s.auto_connect,
+            auto_join: s.auto_join.clone(),
+            is_mock: s.is_mock,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConnectionPhase {
+    Disconnected,
+    Connecting,
+    Registering,
+    Connected,
+    Reconnecting,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BufferKind {
+    ServerConsole,
+    Channel,
+    DirectMessage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MessageKind {
+    Privmsg,
+    Action,
+    Notice,
+    System,
+    Join,
+    Part,
+    Quit,
+    Nick,
+    Topic,
+    Mode,
+    StandardReply,
+}
+
+impl MessageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Privmsg => "privmsg",
+            Self::Action => "action",
+            Self::Notice => "notice",
+            Self::System => "system",
+            Self::Join => "join",
+            Self::Part => "part",
+            Self::Quit => "quit",
+            Self::Nick => "nick",
+            Self::Topic => "topic",
+            Self::Mode => "mode",
+            Self::StandardReply => "standardReply",
+        }
+    }
+
+    pub fn from_storage(s: &str) -> Self {
+        match s {
+            "privmsg" => Self::Privmsg,
+            "action" => Self::Action,
+            "notice" => Self::Notice,
+            "join" => Self::Join,
+            "part" => Self::Part,
+            "quit" => Self::Quit,
+            "nick" => Self::Nick,
+            "topic" => Self::Topic,
+            "mode" => Self::Mode,
+            "standardReply" => Self::StandardReply,
+            _ => Self::System,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberInfo {
+    pub nick: String,
+    pub prefixes: String,
+    pub user: Option<String>,
+    pub host: Option<String>,
+    pub account: Option<String>,
+    pub realname: Option<String>,
+    pub is_away: bool,
+    pub away_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionSummary {
+    pub emoji: String,
+    pub nicks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: String,
+    pub server_id: String,
+    pub buffer_name: String,
+    pub msgid: Option<String>,
+    pub reply_to_msgid: Option<String>,
+    pub reply_preview_nick: Option<String>,
+    pub reply_preview_text: Option<String>,
+    pub timestamp_ms: i64,
+    pub kind: MessageKind,
+    pub sender_nick: String,
+    pub sender_prefixes: String,
+    pub sender_account: Option<String>,
+    pub content: String,
+    pub tags: BTreeMap<String, Option<String>>,
+    pub is_highlight: bool,
+    pub is_self: bool,
+    pub redacted: bool,
+    pub redacted_reason: Option<String>,
+    pub reactions: Vec<ReactionSummary>,
+    pub standard_reply_level: Option<StandardReplyLevel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BufferSnapshot {
+    pub server_id: String,
+    pub name: String,
+    pub kind: BufferKind,
+    pub topic: Option<String>,
+    pub topic_set_by: Option<String>,
+    pub unread_count: u32,
+    pub mention_count: u32,
+    pub members: Vec<MemberInfo>,
+    pub messages: Vec<ChatMessage>,
+    pub joined: bool,
+    #[serde(default)]
+    pub channel_modes: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RawDirection {
+    Incoming,
+    Outgoing,
+    Synthetic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawIrcEntry {
+    pub seq: u64,
+    pub server_id: String,
+    pub timestamp_ms: i64,
+    pub direction: RawDirection,
+    pub raw_line: String,
+    pub command: String,
+    pub tags: BTreeMap<String, Option<String>>,
+    pub is_cap: bool,
+    pub is_sasl: bool,
+    pub is_batch: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TlsInspectorInfo {
+    pub enabled: bool,
+    pub verified: bool,
+    pub pinned_fingerprint: Option<String>,
+    pub observed_fingerprint: Option<String>,
+    pub fingerprint_matched: Option<bool>,
+    pub client_cert_loaded: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatencyStats {
+    pub last_rtt_ms: Option<u64>,
+    pub avg_rtt_ms: Option<u64>,
+    pub min_rtt_ms: Option<u64>,
+    pub max_rtt_ms: Option<u64>,
+    pub pings_sent: u64,
+    pub pongs_received: u64,
+    pub last_pong_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconnectInfo {
+    pub auto_reconnect: bool,
+    pub attempt: u32,
+    pub next_retry_at_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub connected_since_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerInspectorSnapshot {
+    pub server_id: String,
+    pub server_name: String,
+    pub phase: ConnectionPhase,
+    pub transport: String,
+    pub current_nick: String,
+    pub remote_address: String,
+    pub tls: TlsInspectorInfo,
+    pub cap_phase: CapPhase,
+    pub caps_available: BTreeMap<String, Option<String>>,
+    pub caps_enabled: Vec<String>,
+    pub caps_rejected: Vec<String>,
+    pub isupport: BTreeMap<String, Option<String>>,
+    pub network_name: Option<String>,
+    pub casemapping: String,
+    pub chantypes: String,
+    pub prefix_map: String,
+    pub active_batches: Vec<ActiveBatchSummary>,
+    pub completed_batches: u64,
+    pub pending_labels: usize,
+    pub latency: LatencyStats,
+    pub reconnect: ReconnectInfo,
+    pub rx_lines: u64,
+    pub tx_lines: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub msgs_per_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSnapshot {
+    pub config: ServerConfig,
+    pub phase: ConnectionPhase,
+    pub current_nick: String,
+    pub is_away: bool,
+    pub buffers: Vec<BufferSnapshot>,
+    pub inspector: ServerInspectorSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSnapshot {
+    pub servers: Vec<ServerSnapshot>,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum MockAction {
+    BurstMessages { buffer: String, count: u32 },
+    EmitIrcv3Showcase { buffer: String },
+    EmitMention { buffer: String },
+    EmitDirectMessage { from_nick: String, text: String },
+    SimulateDisconnect,
+    InjectRawServerLine { raw_line: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum EngineCommand {
+    AddServer {
+        config: ServerConfig,
+    },
+    UpdateServer {
+        config: ServerConfig,
+    },
+    RemoveServer {
+        server_id: String,
+    },
+    ConnectServer {
+        server_id: String,
+    },
+    DisconnectServer {
+        server_id: String,
+        reason: Option<String>,
+    },
+    SendUserInput {
+        server_id: String,
+        buffer_name: String,
+        input: String,
+    },
+    SendRawLine {
+        server_id: String,
+        raw_line: String,
+    },
+    SendReply {
+        server_id: String,
+        buffer_name: String,
+        reply_to_msgid: String,
+        text: String,
+    },
+    SendReaction {
+        server_id: String,
+        buffer_name: String,
+        target_msgid: String,
+        emoji: String,
+    },
+    SendRedact {
+        server_id: String,
+        buffer_name: String,
+        target_msgid: String,
+        reason: Option<String>,
+    },
+    MarkBufferRead {
+        server_id: String,
+        buffer_name: String,
+    },
+    JoinChannel {
+        server_id: String,
+        channel: String,
+        key: Option<String>,
+    },
+    PartBuffer {
+        server_id: String,
+        buffer_name: String,
+        reason: Option<String>,
+    },
+    OpenDirectMessage {
+        server_id: String,
+        nick: String,
+    },
+    TriggerMockAction {
+        server_id: String,
+        action: MockAction,
+    },
+    ClearRawLog {
+        server_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[allow(clippy::large_enum_variant)]
+pub enum EngineEvent {
+    ServerPhaseChanged {
+        server_id: String,
+        phase: ConnectionPhase,
+        current_nick: String,
+        is_away: bool,
+        error: Option<String>,
+    },
+    BufferUpdated {
+        server_id: String,
+        buffer: BufferSnapshot,
+    },
+    MessageReceived {
+        server_id: String,
+        buffer_name: String,
+        message: ChatMessage,
+    },
+    MessageRedacted {
+        server_id: String,
+        buffer_name: String,
+        msgid: String,
+        reason: Option<String>,
+    },
+    ReactionAdded {
+        server_id: String,
+        buffer_name: String,
+        target_msgid: String,
+        sender_nick: String,
+        emoji: String,
+    },
+    MembersUpdated {
+        server_id: String,
+        buffer_name: String,
+        members: Vec<MemberInfo>,
+    },
+    UnreadUpdated {
+        server_id: String,
+        buffer_name: String,
+        unread_count: u32,
+        mention_count: u32,
+    },
+    RawLine {
+        entry: RawIrcEntry,
+    },
+    InspectorUpdated {
+        inspector: ServerInspectorSnapshot,
+    },
+    NotificationTriggered {
+        server_id: String,
+        server_name: String,
+        buffer_name: String,
+        sender_nick: String,
+        preview: String,
+        is_direct_message: bool,
+    },
+    ServerAdded {
+        server: ServerSnapshot,
+    },
+    ServerRemoved {
+        server_id: String,
+    },
+    ErrorBanner {
+        server_id: Option<String>,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchResult {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub server_id: Option<String>,
+}
