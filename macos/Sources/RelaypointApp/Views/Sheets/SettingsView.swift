@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var store: RelaypointStore
     @Environment(\.dismiss) private var dismiss
+    @LocalState private var highlightKeywordsText: String = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -39,6 +40,16 @@ struct SettingsView: View {
                 Section("Timeline & Notifications") {
                     Toggle("Show JOIN / PART / QUIT events", isOn: $store.preferences.showJoinPartQuit)
                     Toggle("Native Desktop Notifications (mentions & DMs)", isOn: $store.preferences.enableNotifications)
+                    TextField("Highlight Keywords (comma separated)", text: $highlightKeywordsText)
+                        .onChange(of: highlightKeywordsText) { _, newValue in
+                            let parsed = newValue
+                                .split(separator: ",")
+                                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                .filter { !$0.isEmpty }
+                            if parsed != store.preferences.highlightKeywords {
+                                store.preferences.highlightKeywords = parsed
+                            }
+                        }
                 }
             }
             .formStyle(.grouped)
@@ -48,11 +59,20 @@ struct SettingsView: View {
 
             HStack {
                 Spacer()
-                Button("Done") { dismiss() }
-                    .liquidGlassButton(prominent: true)
+                Button("Done") {
+                    store.savePreferences()
+                    dismiss()
+                }
+                .liquidGlassButton(prominent: true)
             }
             .padding()
         }
-        .frame(width: 470, height: 420)
+        .frame(width: 480, height: 460)
+        .onAppear {
+            highlightKeywordsText = store.preferences.highlightKeywords.joined(separator: ", ")
+        }
+        .onChange(of: store.preferences) { _, _ in
+            store.savePreferences()
+        }
     }
 }

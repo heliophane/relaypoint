@@ -440,3 +440,53 @@ fn batch_labels_standard_replies_and_commands() {
         }
     );
 }
+
+#[test]
+fn sasl_auto_falls_back_from_scram_to_plain_on_908_or_prechallenge_904() {
+    let creds = SaslCredentials {
+        mechanism: SaslMechanism::Auto,
+        username: "alice".into(),
+        password: "secret".into(),
+        authzid: None,
+    };
+
+    // Unvalued `CAP LS :sasl` -> Auto tries SCRAM-SHA-256 first, server rejects via 908 + 904
+    let (mut session, first) = SaslSession::start(creds.clone(), &[], false).expect("start auto");
+    assert_eq!(first.to_wire(), "AUTHENTICATE SCRAM-SHA-256");
+
+    let r908 = IrcMessage::parse(":srv 908 * PLAIN,EXTERNAL :are available SASL mechanisms").unwrap();
+    let SaslStep::Send(fallback_msgs) = session.handle_message(&r908) else {
+        panic!("expected AUTHENTICATE PLAIN fallback after 908");
+    };
+    assert_eq!(fallback_msgs[0].to_wire(), "AUTHENTICATE PLAIN");
+    assert_eq!(session.mechanism_name(), "PLAIN");
+
+    // Server may also send trailing 904 for the rejected SCRAM attempt; ignore it once
+    let trailing_904 = IrcMessage::parse(":srv 904 * :SASL authentication failed").unwrap();
+    assert_eq!(session.handle_message(&trailing_904), SaslStep::None);
+
+    // Server now challenges PLAIN
+    let SaslStep::Send(plain_resp) = session.handle_message(&IrcMessage::authenticate("+")) else {
+        panic!("expected PLAIN response");
+    };
+    assert_eq!(plain_resp[0].param(0), Some(B64.encode(b"\0alice\0secret").as_str()));
+
+    let ok = session.handle_message(&IrcMessage::new("903", vec!["alice".into(), "SASL ok".into()]));
+    assert!(matches!(ok, SaslStep::Succeeded(_)));
+
+    // Direct pre-challenge 904 fallback
+    let (mut sess2, first2) = SaslSession::start(creds, &[], false).expect("start auto 2");
+    assert_eq!(first2.to_wire(), "AUTHENTICATE SCRAM-SHA-256");
+    let SaslStep::Send(fb2) = sess2.handle_message(&trailing_904) else {
+        panic!("expected PLAIN fallback on pre-challenge 904");
+    };
+    assert_eq!(fb2[0].to_wire(), "AUTHENTICATE PLAIN");
+    let SaslStep::Send(_) = sess2.handle_message(&IrcMessage::authenticate("+")) else {
+        panic!("expected PLAIN payload");
+    };
+    // Post-challenge 904 (bad password) must fail
+    assert!(matches!(sess2.handle_message(&trailing_904), SaslStep::Failed(_)));
+
+    // PASS message formatting
+    assert_eq!(IrcMessage::pass("hunter2").to_wire(), "PASS hunter2");
+}

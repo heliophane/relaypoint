@@ -1,18 +1,33 @@
+#if canImport(AppKit)
+import AppKit
+#endif
 import Foundation
 import SwiftUI
 
 /// Deterministic high-contrast HSL palette for IRC nicknames.
 public enum NickColor {
-    public static func color(for nick: String, colorScheme: ColorScheme) -> Color {
+    private static func hsbComponents(
+        for nick: String,
+        isDark: Bool
+    ) -> (hue: Double, saturation: Double, brightness: Double) {
         var hash: UInt64 = 5381
         for byte in nick.lowercased().utf8 {
             hash = ((hash &<< 5) &+ hash) &+ UInt64(byte)
         }
-        let hue = Double(hash % 360) / 360.0
-        let saturation = 0.68
-        let brightness = colorScheme == .dark ? 0.86 : 0.44
-        return Color(hue: hue, saturation: saturation, brightness: brightness)
+        return (Double(hash % 360) / 360.0, 0.68, isDark ? 0.86 : 0.44)
     }
+
+    public static func color(for nick: String, colorScheme: ColorScheme) -> Color {
+        let c = hsbComponents(for: nick, isDark: colorScheme == .dark)
+        return Color(hue: c.hue, saturation: c.saturation, brightness: c.brightness)
+    }
+
+    #if canImport(AppKit)
+    public static func nsColor(for nick: String, isDark: Bool) -> NSColor {
+        let c = hsbComponents(for: nick, isDark: isDark)
+        return NSColor(hue: c.hue, saturation: c.saturation, brightness: c.brightness, alpha: 1.0)
+    }
+    #endif
 }
 
 /// Tab-completion engine for channel nicks and IRC slash commands.

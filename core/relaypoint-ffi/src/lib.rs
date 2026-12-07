@@ -77,13 +77,13 @@ pub unsafe extern "C" fn rp_engine_create(
                 serde_json::from_str::<EngineConfig>(&raw).unwrap_or_else(|_| EngineConfig {
                     db_path: ":memory:".to_string(),
                     default_nick: "relayuser".to_string(),
-                    skip_default_seed: false,
+                    ..Default::default()
                 })
             }
             _ => EngineConfig {
                 db_path: ":memory:".to_string(),
                 default_nick: "relayuser".to_string(),
-                skip_default_seed: false,
+                ..Default::default()
             },
         };
 

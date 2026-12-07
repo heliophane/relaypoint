@@ -4,11 +4,36 @@ public struct EngineConfig: Codable, Sendable {
     public var dbPath: String
     public var defaultNick: String
     public var skipDefaultSeed: Bool
+    public var disableOsVault: Bool
 
-    public init(dbPath: String, defaultNick: String = "relayuser", skipDefaultSeed: Bool = false) {
+    public init(
+        dbPath: String,
+        defaultNick: String = "relayuser",
+        skipDefaultSeed: Bool = false,
+        disableOsVault: Bool = false
+    ) {
         self.dbPath = dbPath
         self.defaultNick = defaultNick
         self.skipDefaultSeed = skipDefaultSeed
+        self.disableOsVault = disableOsVault
+    }
+}
+
+public enum AuthMethod: String, Codable, CaseIterable, Sendable, Identifiable {
+    case none
+    case sasl
+    case saslOrNickServ
+    case nickServ
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .none: return "None"
+        case .sasl: return "SASL Only"
+        case .saslOrNickServ: return "SASL + NickServ Fallback"
+        case .nickServ: return "NickServ Only"
+        }
     }
 }
 
@@ -44,9 +69,16 @@ public struct ServerConfig: Codable, Sendable, Identifiable, Hashable {
     public var altNick: String
     public var username: String
     public var realname: String
+    public var authMethod: AuthMethod
     public var saslMechanism: SaslMechanism
     public var saslUsername: String
     public var saslPassword: String
+    public var clearSaslPassword: Bool
+    public var hasSaslPassword: Bool
+    public var serverPassword: String
+    public var clearServerPassword: Bool
+    public var hasServerPassword: Bool
+    public var nickservService: String
     public var autoConnect: Bool
     public var autoJoin: [String]
     public var isMock: Bool
@@ -65,9 +97,16 @@ public struct ServerConfig: Codable, Sendable, Identifiable, Hashable {
         altNick: String? = nil,
         username: String? = nil,
         realname: String = "Relaypoint User",
+        authMethod: AuthMethod = .saslOrNickServ,
         saslMechanism: SaslMechanism = .auto,
         saslUsername: String = "",
         saslPassword: String = "",
+        clearSaslPassword: Bool = false,
+        hasSaslPassword: Bool = false,
+        serverPassword: String = "",
+        clearServerPassword: Bool = false,
+        hasServerPassword: Bool = false,
+        nickservService: String = "NickServ",
         autoConnect: Bool = true,
         autoJoin: [String] = [],
         isMock: Bool = false
@@ -85,9 +124,16 @@ public struct ServerConfig: Codable, Sendable, Identifiable, Hashable {
         self.altNick = altNick ?? "\(nick)_"
         self.username = username ?? nick
         self.realname = realname
+        self.authMethod = authMethod
         self.saslMechanism = saslMechanism
         self.saslUsername = saslUsername
         self.saslPassword = saslPassword
+        self.clearSaslPassword = clearSaslPassword
+        self.hasSaslPassword = hasSaslPassword
+        self.serverPassword = serverPassword
+        self.clearServerPassword = clearServerPassword
+        self.hasServerPassword = hasServerPassword
+        self.nickservService = nickservService
         self.autoConnect = autoConnect
         self.autoJoin = autoJoin
         self.isMock = isMock
@@ -337,6 +383,9 @@ public struct ServerInspectorSnapshot: Codable, Sendable {
     public var rxBytes: UInt64
     public var txBytes: UInt64
     public var msgsPerSec: Double
+    public var authStatus: String
+    public var authenticatedAccount: String?
+    public var secretBackend: String
 }
 
 public struct ServerSnapshot: Codable, Sendable, Identifiable {
@@ -352,6 +401,7 @@ public struct ServerSnapshot: Codable, Sendable, Identifiable {
 public struct EngineSnapshot: Codable, Sendable {
     public var servers: [ServerSnapshot]
     public var version: String
+    public var preferencesJson: String?
 }
 
 public struct DispatchResult: Codable, Sendable {
@@ -488,10 +538,13 @@ public enum EngineCommand: Encodable, Sendable {
     case openDirectMessage(serverId: String, nick: String)
     case triggerMockAction(serverId: String, action: MockAction)
     case clearRawLog(serverId: String)
+    case savePreferences(preferencesJson: String)
+    case setHighlightKeywords(keywords: [String])
 
     private enum CodingKeys: String, CodingKey {
         case type, config, serverId, reason, bufferName, input, rawLine
         case replyToMsgid, text, targetMsgid, emoji, channel, key, nick, action
+        case preferencesJson, keywords
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -565,6 +618,12 @@ public enum EngineCommand: Encodable, Sendable {
         case .clearRawLog(let serverId):
             try c.encode("clearRawLog", forKey: .type)
             try c.encode(serverId, forKey: .serverId)
+        case .savePreferences(let preferencesJson):
+            try c.encode("savePreferences", forKey: .type)
+            try c.encode(preferencesJson, forKey: .preferencesJson)
+        case .setHighlightKeywords(let keywords):
+            try c.encode("setHighlightKeywords", forKey: .type)
+            try c.encode(keywords, forKey: .keywords)
         }
     }
 }
@@ -581,6 +640,7 @@ public enum EngineEvent: Decodable, Sendable {
     case inspectorUpdated(inspector: ServerInspectorSnapshot)
     case notificationTriggered(serverId: String, serverName: String, bufferName: String, senderNick: String, preview: String, isDirectMessage: Bool)
     case serverAdded(server: ServerSnapshot)
+    case serverUpdated(server: ServerSnapshot)
     case serverRemoved(serverId: String)
     case errorBanner(serverId: String?, message: String)
 
@@ -658,6 +718,8 @@ public enum EngineEvent: Decodable, Sendable {
             )
         case "serverAdded":
             self = .serverAdded(server: try c.decode(ServerSnapshot.self, forKey: .server))
+        case "serverUpdated":
+            self = .serverUpdated(server: try c.decode(ServerSnapshot.self, forKey: .server))
         case "serverRemoved":
             self = .serverRemoved(serverId: try c.decode(String.self, forKey: .serverId))
         case "errorBanner":

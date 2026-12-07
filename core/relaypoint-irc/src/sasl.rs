@@ -11,6 +11,45 @@ use crate::message::IrcMessage;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Server authentication strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AuthMethod {
+    None,
+    Sasl,
+    #[default]
+    SaslOrNickServ,
+    NickServ,
+}
+
+impl AuthMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Sasl => "sasl",
+            Self::SaslOrNickServ => "saslOrNickServ",
+            Self::NickServ => "nickServ",
+        }
+    }
+
+    pub fn from_stored(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Self::None,
+            "sasl" => Self::Sasl,
+            "nickserv" | "nick_serv" => Self::NickServ,
+            _ => Self::SaslOrNickServ,
+        }
+    }
+
+    pub fn uses_sasl(self) -> bool {
+        matches!(self, Self::Sasl | Self::SaslOrNickServ)
+    }
+
+    pub fn allows_nickserv(self) -> bool {
+        matches!(self, Self::SaslOrNickServ | Self::NickServ)
+    }
+}
+
 /// Supported SASL authentication mechanisms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +136,7 @@ pub struct SaslSession {
     active: ActiveMechanism,
     incoming_chunks: String,
     finished: bool,
+    pending_scram_904_skip: bool,
 }
 
 impl SaslSession {
@@ -117,6 +157,7 @@ impl SaslSession {
             active: selected,
             incoming_chunks: String::new(),
             finished: false,
+            pending_scram_904_skip: false,
         };
         Ok((session, IrcMessage::authenticate(mech_wire)))
     }
@@ -140,6 +181,7 @@ impl SaslSession {
             }),
             incoming_chunks: String::new(),
             finished: false,
+            pending_scram_904_skip: false,
         };
         (session, IrcMessage::authenticate("SCRAM-SHA-256"))
     }
@@ -164,17 +206,35 @@ impl SaslSession {
 
         match msg.command.as_str() {
             "AUTHENTICATE" => {
+                self.pending_scram_904_skip = false;
                 let chunk = msg.param(0).unwrap_or("");
                 self.handle_authenticate_chunk(chunk)
             }
             // 903 RPL_SASLSUCCESS, 900 RPL_LOGGEDIN
             "903" => {
                 self.finished = true;
+                self.pending_scram_904_skip = false;
                 SaslStep::Succeeded(format!("SASL {} succeeded", self.mechanism_name()))
             }
             // 904 ERR_SASLFAIL, 905 ERR_SASLTOOLONG, 906 ERR_SASLABORTED, 907 ERR_SASLALREADY
-            "904" | "905" | "906" => {
+            "904" => {
+                if self.pending_scram_904_skip {
+                    self.pending_scram_904_skip = false;
+                    return SaslStep::None;
+                }
+                if self.can_fallback_scram_to_plain(None) {
+                    return self.switch_to_plain(false);
+                }
                 self.finished = true;
+                let detail = msg
+                    .trailing()
+                    .unwrap_or("SASL authentication failed")
+                    .to_string();
+                SaslStep::Failed(detail)
+            }
+            "905" | "906" => {
+                self.finished = true;
+                self.pending_scram_904_skip = false;
                 let detail = msg
                     .trailing()
                     .unwrap_or("SASL authentication failed")
@@ -183,10 +243,16 @@ impl SaslSession {
             }
             "907" => {
                 self.finished = true;
+                self.pending_scram_904_skip = false;
                 SaslStep::Succeeded("Already authenticated".to_string())
             }
             "908" => {
                 // RPL_SASLMECHS: server lists supported mechanisms after rejection
+                let advertised = (msg.params.len() >= 3).then(|| msg.param(1)).flatten();
+                if self.can_fallback_scram_to_plain(advertised) {
+                    return self.switch_to_plain(true);
+                }
+                self.finished = true;
                 let detail = msg
                     .trailing()
                     .unwrap_or("Unsupported SASL mechanism")
@@ -195,6 +261,35 @@ impl SaslSession {
             }
             _ => SaslStep::None,
         }
+    }
+
+    fn can_fallback_scram_to_plain(&self, advertised_mechs: Option<&str>) -> bool {
+        if self.creds.mechanism != SaslMechanism::Auto
+            || self.creds.username.is_empty()
+            || self.creds.password.is_empty()
+        {
+            return false;
+        }
+        let is_scram_prechallenge = matches!(
+            self.active,
+            ActiveMechanism::ScramSha256(ref st) if st.phase == ScramPhase::AwaitingInitialPlus
+        );
+        if !is_scram_prechallenge {
+            return false;
+        }
+        match advertised_mechs {
+            Some(list) if !list.trim().is_empty() => list
+                .split([',', ' '])
+                .any(|m| m.trim().eq_ignore_ascii_case("PLAIN")),
+            _ => true,
+        }
+    }
+
+    fn switch_to_plain(&mut self, skip_trailing_904: bool) -> SaslStep {
+        self.active = ActiveMechanism::Plain;
+        self.incoming_chunks.clear();
+        self.pending_scram_904_skip = skip_trailing_904;
+        SaslStep::Send(vec![IrcMessage::authenticate("PLAIN")])
     }
 
     fn handle_authenticate_chunk(&mut self, chunk: &str) -> SaslStep {

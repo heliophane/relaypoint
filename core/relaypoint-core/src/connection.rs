@@ -59,10 +59,19 @@ pub enum DbWriteOp {
 }
 
 /// Shared runtime callbacks provided by `engine.rs` to connection tasks.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedSecrets {
+    pub sasl_password: Option<String>,
+    pub server_password: Option<String>,
+    pub backend_name: String,
+}
+
 pub trait EngineSink: Send + Sync + 'static {
     fn emit(&self, event: EngineEvent);
     fn write_db(&self, op: DbWriteOp);
     fn lookup_reply_preview(&self, server_id: &str, msgid: &str) -> Option<(String, String)>;
+    fn resolve_secrets(&self, config: &ServerConfig) -> ResolvedSecrets;
+    fn highlight_keywords(&self) -> Vec<String>;
 }
 
 /// In-memory buffer state for `*status`, channels, or DMs.
@@ -165,6 +174,11 @@ pub struct ServerRuntime {
     pub latency: LatencyStats,
     pub reconnect: ReconnectInfo,
     pub tls: Arc<Mutex<TlsInspectorInfo>>,
+    pub auth_status: String,
+    pub authenticated_account: Option<String>,
+    pub secret_backend: String,
+    pub sasl_succeeded: bool,
+    pub nickserv_sent: bool,
     pub rx_lines: u64,
     pub tx_lines: u64,
     pub rx_bytes: u64,
@@ -180,13 +194,25 @@ pub struct ServerRuntime {
 }
 
 impl ServerRuntime {
-    pub fn new(config: ServerConfig) -> Self {
+    pub fn new(config: ServerConfig, secret_backend: String) -> Self {
         let mut buffers = BTreeMap::new();
         buffers.insert(
             STATUS_BUFFER.to_string(),
             BufferState::new(&config.id, STATUS_BUFFER, BufferKind::ServerConsole),
         );
         let current_nick = config.nick.clone();
+        let initial_auth_status = if config.auth_method == relaypoint_irc::AuthMethod::None {
+            "Disabled".to_string()
+        } else if config.has_sasl_password
+            || config
+                .client_cert_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            "Configured (not connected)".to_string()
+        } else {
+            "Not configured".to_string()
+        };
         Self {
             tls: Arc::new(Mutex::new(TlsInspectorInfo {
                 enabled: config.use_tls && !config.is_mock,
@@ -219,6 +245,11 @@ impl ServerRuntime {
                 auto_reconnect: true,
                 ..Default::default()
             },
+            auth_status: initial_auth_status,
+            authenticated_account: None,
+            secret_backend,
+            sasl_succeeded: false,
+            nickserv_sent: false,
             rx_lines: 0,
             tx_lines: 0,
             rx_bytes: 0,
@@ -273,12 +304,17 @@ impl ServerRuntime {
                 "900" | "901" | "902" | "903" | "904" | "905" | "906" | "907" | "908"
             );
         let is_batch = command.eq_ignore_ascii_case("BATCH") || tags.contains_key("batch");
+        let sanitized_line = if direction == RawDirection::Outgoing {
+            redact_outgoing_raw_line(&raw_line, &command, &self.config.nickserv_service)
+        } else {
+            raw_line
+        };
         let entry = RawIrcEntry {
             seq: self.next_seq,
             server_id: self.config.id.clone(),
             timestamp_ms: Utc::now().timestamp_millis(),
             direction,
-            raw_line,
+            raw_line: sanitized_line,
             command,
             tags,
             is_cap,
@@ -363,6 +399,9 @@ impl ServerRuntime {
             rx_bytes: self.rx_bytes,
             tx_bytes: self.tx_bytes,
             msgs_per_sec: self.msgs_per_sec(),
+            auth_status: self.auth_status.clone(),
+            authenticated_account: self.authenticated_account.clone(),
+            secret_backend: self.secret_backend.clone(),
         }
     }
 
@@ -383,7 +422,7 @@ impl ServerRuntime {
                 .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
         });
         ServerSnapshot {
-            config: self.config.clone(),
+            config: self.config.redacted(),
             phase: self.phase,
             current_nick: self.current_nick.clone(),
             is_away: self.is_away,
@@ -417,12 +456,34 @@ pub fn spawn_server_connection(
                 rt.pending_pings.clear();
                 rt.reconnect.last_error = None;
                 rt.reconnect.next_retry_at_ms = None;
+                rt.authenticated_account = None;
+                rt.sasl_succeeded = false;
+                rt.nickserv_sent = false;
                 (rt.config.clone(), rt.tls.clone(), rt.config.id.clone())
             };
 
+            let secrets = sink.resolve_secrets(&config);
+            {
+                let mut rt = runtime.lock().unwrap();
+                rt.secret_backend = secrets.backend_name.clone();
+                rt.auth_status = if config.auth_method == relaypoint_irc::AuthMethod::None {
+                    "Disabled".to_string()
+                } else if secrets.sasl_password.is_some()
+                    || secrets.server_password.is_some()
+                    || config
+                        .client_cert_path
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    "Authenticating...".to_string()
+                } else {
+                    "Not configured".to_string()
+                };
+            }
+
             emit_phase(&runtime, &sink);
 
-            let connect_res = establish_transport(&config, &tls_arc, &runtime).await;
+            let connect_res = establish_transport(&config, &secrets, &tls_arc, &runtime).await;
             let connected_ok = match connect_res {
                 Ok(TransportStream::Plain(stream)) => {
                     backoff_secs = 2;
@@ -433,6 +494,7 @@ pub fn spawn_server_connection(
                         &mut ctrl_rx,
                         generation,
                         &config,
+                        &secrets,
                     )
                     .await
                 }
@@ -445,6 +507,7 @@ pub fn spawn_server_connection(
                         &mut ctrl_rx,
                         generation,
                         &config,
+                        &secrets,
                     )
                     .await
                 }
@@ -457,6 +520,7 @@ pub fn spawn_server_connection(
                         &mut ctrl_rx,
                         generation,
                         &config,
+                        &secrets,
                     )
                     .await
                 }
@@ -547,6 +611,7 @@ enum TransportStream {
 
 async fn establish_transport(
     config: &ServerConfig,
+    secrets: &ResolvedSecrets,
     tls_arc: &Arc<Mutex<TlsInspectorInfo>>,
     runtime: &Arc<Mutex<ServerRuntime>>,
 ) -> Result<TransportStream, String> {
@@ -557,7 +622,12 @@ async fn establish_transport(
             let mut rt = runtime.lock().unwrap();
             rt.mock_tx = Some(mock_tx);
         }
-        spawn_mock_irc_server(server_stream, mock_rx, config.clone());
+        spawn_mock_irc_server(
+            server_stream,
+            mock_rx,
+            config.clone(),
+            secrets.sasl_password.clone(),
+        );
         return Ok(TransportStream::Mock(client_stream));
     }
 
@@ -592,6 +662,7 @@ async fn run_io_loop<S>(
     ctrl_rx: &mut mpsc::UnboundedReceiver<ConnectionControl>,
     generation: u64,
     config: &ServerConfig,
+    secrets: &ResolvedSecrets,
 ) -> bool
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -614,25 +685,33 @@ where
         .client_cert_path
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
+    let effective_sasl_username = if config.sasl_username.trim().is_empty() {
+        config.nick.clone()
+    } else {
+        config.sasl_username.trim().to_string()
+    };
+    let sasl_password = secrets.sasl_password.clone().unwrap_or_default();
     let sasl_creds = SaslCredentials {
         mechanism: config.sasl_mechanism,
-        username: config.sasl_username.clone(),
-        password: config.sasl_password.clone(),
+        username: effective_sasl_username,
+        password: sasl_password,
         authzid: None,
     };
-    let has_sasl = sasl_creds.is_configured(has_client_cert);
+    let has_sasl = config.auth_method.uses_sasl() && sasl_creds.is_configured(has_client_cert);
     let mut sasl_session: Option<SaslSession> = None;
 
-    // Kick off registration: CAP LS 302, NICK, USER
+    // Kick off registration: CAP LS 302, optional PASS, NICK, USER
     let cap_ls = {
         let mut rt = runtime.lock().unwrap();
         rt.cap.start_ls()
     };
-    let init_msgs = [
-        cap_ls,
-        IrcMessage::nick(&config.nick),
-        IrcMessage::user(&config.username, &config.realname),
-    ];
+    let mut init_msgs = Vec::with_capacity(4);
+    init_msgs.push(cap_ls);
+    if let Some(server_pass) = secrets.server_password.as_deref().filter(|s| !s.is_empty()) {
+        init_msgs.push(IrcMessage::pass(server_pass));
+    }
+    init_msgs.push(IrcMessage::nick(&config.nick));
+    init_msgs.push(IrcMessage::user(&config.username, &config.realname));
     for msg in &init_msgs {
         if send_irc_message(&mut write_half, runtime, sink, msg, false)
             .await
@@ -1158,20 +1237,51 @@ fn process_incoming_message(
             CapAction::StartSasl { available_mechs } => {
                 match SaslSession::start(sasl_creds.clone(), &available_mechs, has_client_cert) {
                     Ok((sess, auth_msg)) => {
+                        let status = format!("SASL {}...", sess.mechanism_name());
+                        let insp = {
+                            let mut rt = runtime.lock().unwrap();
+                            rt.auth_status = status;
+                            rt.inspector_snapshot()
+                        };
+                        sink.emit(EngineEvent::InspectorUpdated { inspector: insp });
                         *sasl_session = Some(sess);
                         replies.push(auth_msg);
                     }
                     Err(err) => {
+                        let (end, insp, server_id, should_err) = {
+                            let mut rt = runtime.lock().unwrap();
+                            let will_fallback = rt.config.auth_method.allows_nickserv()
+                                && rt.config.has_sasl_password;
+                            rt.auth_status = if will_fallback {
+                                format!(
+                                    "SASL unavailable ({err}); will try {} on 001",
+                                    rt.config.nickserv_service
+                                )
+                            } else {
+                                format!("SASL skipped: {err}")
+                            };
+                            let end = rt.cap.finish_negotiation();
+                            let insp = rt.inspector_snapshot();
+                            (
+                                end,
+                                insp,
+                                rt.config.id.clone(),
+                                has_sasl && !will_fallback,
+                            )
+                        };
                         append_status_message(
                             runtime,
                             sink,
                             MessageKind::System,
                             format!("SASL skipped: {err}"),
                         );
-                        let end = {
-                            let mut rt = runtime.lock().unwrap();
-                            rt.cap.finish_negotiation()
-                        };
+                        sink.emit(EngineEvent::InspectorUpdated { inspector: insp });
+                        if should_err {
+                            sink.emit(EngineEvent::ErrorBanner {
+                                server_id: Some(server_id),
+                                message: format!("SASL skipped: {err}"),
+                            });
+                        }
                         if let Some(end_msg) = end {
                             replies.push(end_msg);
                         }
@@ -1199,6 +1309,12 @@ fn process_incoming_message(
     {
         if msg.command == "900" {
             if let Some(account) = msg.param(2) {
+                let insp = {
+                    let mut rt = runtime.lock().unwrap();
+                    rt.authenticated_account = Some(account.to_string());
+                    rt.inspector_snapshot()
+                };
+                sink.emit(EngineEvent::InspectorUpdated { inspector: insp });
                 append_status_message(
                     runtime,
                     sink,
@@ -1208,15 +1324,32 @@ fn process_incoming_message(
             }
         }
         if let Some(sess) = sasl_session.as_mut() {
+            let prev_mech = sess.mechanism_name();
             match sess.handle_message(msg) {
                 SaslStep::None => {}
-                SaslStep::Send(msgs) => replies.extend(msgs),
+                SaslStep::Send(msgs) => {
+                    let next_mech = sess.mechanism_name();
+                    if next_mech != prev_mech {
+                        let insp = {
+                            let mut rt = runtime.lock().unwrap();
+                            rt.auth_status = format!("SASL {next_mech}...");
+                            rt.inspector_snapshot()
+                        };
+                        sink.emit(EngineEvent::InspectorUpdated { inspector: insp });
+                    }
+                    replies.extend(msgs);
+                }
                 SaslStep::Succeeded(info) => {
-                    append_status_message(runtime, sink, MessageKind::System, info);
-                    let end = {
+                    append_status_message(runtime, sink, MessageKind::System, info.clone());
+                    let (end, insp) = {
                         let mut rt = runtime.lock().unwrap();
-                        rt.cap.finish_negotiation()
+                        rt.sasl_succeeded = true;
+                        rt.auth_status = info;
+                        let end = rt.cap.finish_negotiation();
+                        let insp = rt.inspector_snapshot();
+                        (end, insp)
                     };
+                    sink.emit(EngineEvent::InspectorUpdated { inspector: insp });
                     if let Some(end_msg) = end {
                         replies.push(end_msg);
                     }
@@ -1228,10 +1361,30 @@ fn process_incoming_message(
                         MessageKind::System,
                         format!("SASL authentication failed: {err}"),
                     );
-                    let end = {
+                    let (end, insp, server_id, emit_banner) = {
                         let mut rt = runtime.lock().unwrap();
-                        rt.cap.finish_negotiation()
+                        let will_fallback = rt.config.auth_method.allows_nickserv()
+                            && rt.config.has_sasl_password;
+                        rt.sasl_succeeded = false;
+                        rt.auth_status = if will_fallback {
+                            format!(
+                                "SASL failed ({err}); will try {} on 001",
+                                rt.config.nickserv_service
+                            )
+                        } else {
+                            format!("SASL failed: {err}")
+                        };
+                        let end = rt.cap.finish_negotiation();
+                        let insp = rt.inspector_snapshot();
+                        (end, insp, rt.config.id.clone(), !will_fallback)
                     };
+                    sink.emit(EngineEvent::InspectorUpdated { inspector: insp });
+                    if emit_banner {
+                        sink.emit(EngineEvent::ErrorBanner {
+                            server_id: Some(server_id),
+                            message: format!("SASL authentication failed: {err}"),
+                        });
+                    }
                     if let Some(end_msg) = end {
                         replies.push(end_msg);
                     }
@@ -1280,7 +1433,7 @@ fn process_incoming_message(
     match msg.command.as_str() {
         "001" => {
             *registered_at_least_once = true;
-            let auto_join_channels: Vec<String> = {
+            let (auto_join_channels, nickserv_cfg) = {
                 let mut rt = runtime.lock().unwrap();
                 if let Some(nick) = msg.param(0) {
                     rt.current_nick = nick.to_string();
@@ -1291,11 +1444,53 @@ fn process_incoming_message(
                 rt.reconnect.next_retry_at_ms = None;
                 rt.reconnect.connected_since_ms = Some(Utc::now().timestamp_millis());
                 emit_phase_locked(&rt, sink);
-                rt.config.auto_join.clone()
+                let should_nickserv = !rt.sasl_succeeded
+                    && !rt.nickserv_sent
+                    && rt.config.auth_method.allows_nickserv()
+                    && rt.config.has_sasl_password;
+                let nickserv_cfg = if should_nickserv {
+                    rt.nickserv_sent = true;
+                    let target = if rt.config.nickserv_service.trim().is_empty() {
+                        "NickServ".to_string()
+                    } else {
+                        rt.config.nickserv_service.trim().to_string()
+                    };
+                    let ident_user = if rt.config.sasl_username.trim().is_empty() {
+                        rt.current_nick.clone()
+                    } else {
+                        rt.config.sasl_username.trim().to_string()
+                    };
+                    Some((rt.config.clone(), target, ident_user))
+                } else {
+                    None
+                };
+                (rt.config.auto_join.clone(), nickserv_cfg)
             };
 
             if let Some(welcome) = msg.trailing() {
                 append_status_message(runtime, sink, MessageKind::System, welcome.to_string());
+            }
+
+            if let Some((cfg_for_secrets, target, ident_user)) = nickserv_cfg {
+                let resolved = sink.resolve_secrets(&cfg_for_secrets);
+                if let Some(pw) = resolved.sasl_password.filter(|p| !p.is_empty()) {
+                    replies.push(IrcMessage::privmsg(
+                        &target,
+                        format!("IDENTIFY {ident_user} {pw}"),
+                    ));
+                    let insp = {
+                        let mut rt = runtime.lock().unwrap();
+                        rt.auth_status = format!("Sent {target} IDENTIFY");
+                        rt.inspector_snapshot()
+                    };
+                    sink.emit(EngineEvent::InspectorUpdated { inspector: insp });
+                    append_status_message(
+                        runtime,
+                        sink,
+                        MessageKind::System,
+                        format!("Sent {target} IDENTIFY for '{ident_user}'"),
+                    );
+                }
             }
 
             for chan in auto_join_channels {
@@ -1795,8 +1990,40 @@ fn handle_privmsg_or_notice(
     let mut rt = runtime.lock().unwrap();
     let server_id = rt.config.id.clone();
     let server_name = rt.config.name.clone();
+    let nickserv_service = rt.config.nickserv_service.clone();
     let my_nick = rt.current_nick.clone();
     let is_self = sender_nick.eq_ignore_ascii_case(&my_nick);
+
+    let mut auth_inspector_update: Option<ServerInspectorSnapshot> = None;
+    let mut auth_error_banner: Option<String> = None;
+    if msg.command == "NOTICE" && sender_nick.eq_ignore_ascii_case(&nickserv_service) {
+        let lower = content.to_ascii_lowercase();
+        if lower.contains("now identified")
+            || lower.contains("logged in")
+            || lower.contains("password accepted")
+            || lower.contains("already identified")
+        {
+            rt.auth_status = format!("Authenticated via {nickserv_service}");
+            if rt.authenticated_account.is_none() {
+                let acct = if rt.config.sasl_username.trim().is_empty() {
+                    my_nick.clone()
+                } else {
+                    rt.config.sasl_username.trim().to_string()
+                };
+                rt.authenticated_account = Some(acct);
+            }
+            auth_inspector_update = Some(rt.inspector_snapshot());
+        } else if lower.contains("invalid password")
+            || lower.contains("password incorrect")
+            || lower.contains("authentication failed")
+            || lower.contains("isn't registered")
+            || lower.contains("not registered")
+        {
+            rt.auth_status = format!("{nickserv_service} rejected credentials");
+            auth_error_banner = Some(format!("{nickserv_service}: {content}"));
+            auth_inspector_update = Some(rt.inspector_snapshot());
+        }
+    }
 
     let (buffer_name, buffer_kind) = if msg.command == "NOTICE" && msg.prefix.as_ref().and_then(|p| p.nick()).is_none() {
         (STATUS_BUFFER.to_string(), BufferKind::ServerConsole)
@@ -1822,10 +2049,14 @@ fn handle_privmsg_or_notice(
         .map(|m| m.prefixes.clone())
         .unwrap_or_default();
 
+    let highlight_keywords = sink.highlight_keywords();
     let is_dm = buffer_kind == BufferKind::DirectMessage;
+    let is_service_notice =
+        msg.command == "NOTICE" && sender_nick.eq_ignore_ascii_case(&nickserv_service);
     let is_highlight = !is_self
         && !suppress_notifications
-        && (is_dm || contains_nick_mention(&content, &my_nick));
+        && !is_service_notice
+        && (is_dm || matches_highlight(&content, &my_nick, &highlight_keywords));
 
     let msgid = msg.tags.msgid().map(str::to_string);
     if let Some(mid) = &msgid {
@@ -1918,7 +2149,7 @@ fn handle_privmsg_or_notice(
         });
         if is_highlight {
             sink.emit(EngineEvent::NotificationTriggered {
-                server_id,
+                server_id: server_id.clone(),
                 server_name,
                 buffer_name: canonical_buf_name,
                 sender_nick,
@@ -1926,6 +2157,15 @@ fn handle_privmsg_or_notice(
                 is_direct_message: is_dm,
             });
         }
+    }
+    if let Some(inspector) = auth_inspector_update {
+        sink.emit(EngineEvent::InspectorUpdated { inspector });
+    }
+    if let Some(err_msg) = auth_error_banner {
+        sink.emit(EngineEvent::ErrorBanner {
+            server_id: Some(server_id),
+            message: err_msg,
+        });
     }
 }
 
@@ -2491,6 +2731,63 @@ fn parse_userhost_nick(raw: &str) -> (String, Option<String>, Option<String>) {
         return (nick.to_string(), Some(rest.to_string()), None);
     }
     (raw.to_string(), None, None)
+}
+
+fn matches_highlight(content: &str, nick: &str, keywords: &[String]) -> bool {
+    contains_nick_mention(content, nick)
+        || keywords
+            .iter()
+            .filter(|k| !k.trim().is_empty())
+            .any(|k| contains_nick_mention(content, k.trim()))
+}
+
+fn redact_outgoing_raw_line(raw_line: &str, command: &str, nickserv_service: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+
+    if command.eq_ignore_ascii_case("PASS") {
+        return "PASS [redacted]".to_string();
+    }
+    if command.eq_ignore_ascii_case("AUTHENTICATE") {
+        if let Some(arg) = raw_line
+            .split_once(' ')
+            .map(|(_, r)| r.trim())
+            .filter(|a| !a.is_empty())
+        {
+            if arg != "+"
+                && !arg.eq_ignore_ascii_case("PLAIN")
+                && !arg.eq_ignore_ascii_case("EXTERNAL")
+                && !arg.eq_ignore_ascii_case("SCRAM-SHA-256")
+                && !arg.starts_with('[')
+            {
+                if let Ok(decoded) = B64.decode(arg) {
+                    if decoded.contains(&0) {
+                        return "AUTHENTICATE [redacted SASL PLAIN payload]".to_string();
+                    }
+                }
+            }
+        }
+    }
+    if command.eq_ignore_ascii_case("PRIVMSG") {
+        if let Ok(parsed) = IrcMessage::parse(raw_line) {
+            if let (Some(target), Some(text)) = (parsed.param(0), parsed.param(1)) {
+                let is_service = target.eq_ignore_ascii_case(nickserv_service)
+                    || target.eq_ignore_ascii_case("NickServ");
+                let trimmed = text.trim_start();
+                if is_service
+                    && trimmed
+                        .get(..8)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("IDENTIFY"))
+                    && trimmed
+                        .as_bytes()
+                        .get(8)
+                        .is_some_and(|b| b.is_ascii_whitespace())
+                {
+                    return format!("PRIVMSG {target} :IDENTIFY [redacted]");
+                }
+            }
+        }
+    }
+    raw_line.to_string()
 }
 
 fn contains_nick_mention(content: &str, nick: &str) -> bool {

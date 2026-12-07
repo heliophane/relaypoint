@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import RelaypointCore
 import SwiftUI
@@ -146,6 +147,38 @@ enum IrcEventPalette {
 
     static func dividerColor(_ scheme: ColorScheme) -> Color {
         Color.primary.opacity(scheme == .dark ? 0.12 : 0.10)
+    }
+
+    static func nsJoinColor(isDark: Bool) -> NSColor {
+        isDark
+            ? NSColor(srgbRed: 0.90, green: 0.56, blue: 0.36, alpha: 1.0)
+            : NSColor(srgbRed: 0.68, green: 0.28, blue: 0.08, alpha: 1.0)
+    }
+
+    static func nsPartQuitColor(isDark: Bool) -> NSColor {
+        isDark
+            ? NSColor(srgbRed: 0.78, green: 0.72, blue: 0.36, alpha: 1.0)
+            : NSColor(srgbRed: 0.54, green: 0.44, blue: 0.04, alpha: 1.0)
+    }
+
+    static func nsNickColor(isDark: Bool) -> NSColor {
+        isDark
+            ? NSColor(srgbRed: 0.48, green: 0.74, blue: 0.96, alpha: 1.0)
+            : NSColor(srgbRed: 0.14, green: 0.38, blue: 0.70, alpha: 1.0)
+    }
+
+    static func nsModeTopicColor(isDark: Bool) -> NSColor {
+        isDark
+            ? NSColor(srgbRed: 0.42, green: 0.84, blue: 0.60, alpha: 1.0)
+            : NSColor(srgbRed: 0.08, green: 0.50, blue: 0.28, alpha: 1.0)
+    }
+
+    static func nsHighlightBackground(isDark: Bool) -> NSColor {
+        NSColor.systemOrange.withAlphaComponent(isDark ? 0.18 : 0.14)
+    }
+
+    static func nsDividerColor(isDark: Bool) -> NSColor {
+        NSColor.labelColor.withAlphaComponent(isDark ? 0.12 : 0.10)
     }
 }
 
