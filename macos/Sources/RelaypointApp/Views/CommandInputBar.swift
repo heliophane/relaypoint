@@ -3,10 +3,12 @@ import SwiftUI
 
 struct CommandInputBar: View {
     @Bindable var store: RelaypointStore
+    @Environment(\.colorScheme) private var colorScheme
     @LocalState private var inputText: String = ""
     @LocalState private var historyCursor: Int? = nil
     @LocalState private var showNickPopover: Bool = false
     @LocalState private var newNickDraft: String = ""
+    @LocalState private var awayMessageDraft: String = ""
     @FocusState private var isFocused: Bool
 
     var body: some View {
@@ -32,35 +34,39 @@ struct CommandInputBar: View {
                     .buttonStyle(.plain)
                     .help("Cancel Reply (Esc)")
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .liquidGlassRounded(.regular, tint: .accentColor, cornerRadius: 10)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Color.accentColor.opacity(0.32), lineWidth: 0.75)
+                }
             }
 
-            HStack(spacing: 8) {
-                if let srv = store.selectedServer {
+            HStack(spacing: 6) {
+                if store.preferences.showInputNickButton, let srv = store.selectedServer {
                     Button {
                         newNickDraft = srv.currentNick
+                        awayMessageDraft = ""
                         showNickPopover = true
                     } label: {
                         HStack(spacing: 5) {
                             Circle()
                                 .fill(srv.phase == .connected ? (srv.isAway ? Color.orange : Color.green) : Color.gray)
-                                .frame(width: 7, height: 7)
+                                .frame(width: 6.5, height: 6.5)
                             Text(srv.currentNick)
-                                .font(.system(.callout, design: .monospaced).weight(.semibold))
+                                .font(.system(size: 12, weight: .semibold, design: store.preferences.fontStyle == .system ? .default : .monospaced))
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
                     }
-                    .buttonStyle(.plain)
-                    .liquidGlassCapsule(interactive: true)
-                    .help("Click to change nickname (/nick)")
+                    .buttonStyle(AquaBevelButtonStyle())
+                    .help("Click to change nickname or Away status")
                     .popover(isPresented: $showNickPopover, arrowEdge: .top) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Change Nickname")
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Nickname & Status")
                                 .font(.caption.bold())
                             HStack(spacing: 6) {
                                 TextField("Nickname", text: $newNickDraft)
@@ -71,67 +77,146 @@ struct CommandInputBar: View {
                                     .liquidGlassButton(prominent: true)
                                     .controlSize(.small)
                             }
+                            Divider()
+                            HStack(spacing: 6) {
+                                TextField(srv.isAway ? "Currently Away" : "Away reason…", text: $awayMessageDraft)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 150)
+                                    .onSubmit {
+                                        store.setAway(awayMessageDraft.isEmpty ? "Away" : awayMessageDraft)
+                                        showNickPopover = false
+                                    }
+                                Button(srv.isAway ? "Set Back" : "Set Away") {
+                                    store.setAway(srv.isAway ? nil : (awayMessageDraft.isEmpty ? "Away" : awayMessageDraft))
+                                    showNickPopover = false
+                                }
+                                .controlSize(.small)
+                            }
                         }
                         .padding(12)
                     }
                 }
 
-                TextField(
-                    "Message \(store.selectedBuffer?.name ?? "*status") or /join /msg /nick /me /whois /raw…",
-                    text: $inputText
-                )
-                .textFieldStyle(.plain)
-                .font(.system(.body, design: store.preferences.fontStyle == .monospace ? .monospaced : .default))
-                .focused($isFocused)
-                .onSubmit {
-                    submit()
-                }
-                .onKeyPress(.tab) {
-                    handleTabCompletion()
-                    return .handled
-                }
-                .onKeyPress(.upArrow) {
-                    navigateHistory(direction: -1)
-                    return .handled
-                }
-                .onKeyPress(.downArrow) {
-                    navigateHistory(direction: 1)
-                    return .handled
-                }
-                .onKeyPress(.escape) {
-                    if store.replyTargetMessage != nil {
-                        store.replyTargetMessage = nil
+                // Classic recessed Aqua input field
+                HStack(spacing: 4) {
+                    TextField(
+                        "Message \(store.selectedBuffer?.name ?? "*status") or /join /msg /nick /me /whois /raw…",
+                        text: $inputText
+                    )
+                    .textFieldStyle(.plain)
+                    .font(inputFont)
+                    .focused($isFocused)
+                    .onSubmit {
+                        submit()
+                    }
+                    .onKeyPress(.tab) {
+                        handleTabCompletion()
                         return .handled
                     }
-                    return .ignored
+                    .onKeyPress(.upArrow) {
+                        navigateHistory(direction: -1)
+                        return .handled
+                    }
+                    .onKeyPress(.downArrow) {
+                        navigateHistory(direction: 1)
+                        return .handled
+                    }
+                    .onKeyPress(.escape) {
+                        if store.replyTargetMessage != nil {
+                            store.replyTargetMessage = nil
+                            return .handled
+                        }
+                        return .ignored
+                    }
+
+                    if !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button(action: submit) {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Send Message (Return)")
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4.5)
+                .background(
+                    Color(nsColor: .textBackgroundColor),
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(
+                            isFocused
+                                ? Color.accentColor.opacity(0.7)
+                                : Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.20),
+                            lineWidth: isFocused ? 1.25 : 0.75
+                        )
                 }
 
-                if inputText.isEmpty {
-                    Text("Tab ⇥")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .fixedSize(horizontal: true, vertical: false)
+                if store.preferences.showInputHistoryMenu {
+                    Menu {
+                        if !store.commandHistory.isEmpty {
+                            Section("Recent Input") {
+                                ForEach(Array(store.commandHistory.suffix(12).reversed()), id: \.self) { item in
+                                    Button(item) {
+                                        inputText = item
+                                        isFocused = true
+                                    }
+                                }
+                            }
+                            Divider()
+                        }
+                        Section("Quick Commands") {
+                            Button("/join #channel") { inputText = "/join #"; isFocused = true }
+                            Button("/me action") { inputText = "/me "; isFocused = true }
+                            Button("/nick newnick") { inputText = "/nick "; isFocused = true }
+                            Button("/away reason") { inputText = "/away "; isFocused = true }
+                            Button("/topic new topic") { inputText = "/topic "; isFocused = true }
+                            Button("/whois nick") { inputText = "/whois "; isFocused = true }
+                            Button("/clear") { store.clearCurrentBuffer() }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .frame(width: 22, height: 22)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .stroke(Color.primary.opacity(0.18), lineWidth: 0.75)
+                    }
+                    .fixedSize()
+                    .help("Command History & Quick IRC Commands")
                 }
-
-                Button(action: submit) {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 11, weight: .bold))
-                        .frame(width: 22, height: 22)
-                }
-                .liquidGlassButton(prominent: true)
-                .clipShape(Circle())
-                .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .liquidGlassRounded(.regular, interactive: true, cornerRadius: 14)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
         .background(.bar)
         .onAppear {
             isFocused = true
+        }
+    }
+
+    private var inputFont: Font {
+        let size = CGFloat(min(max(store.preferences.fontSize, 10), 20))
+        guard store.preferences.inputUsesTranscriptFont else {
+            return .system(size: 13)
+        }
+        switch store.preferences.fontStyle {
+        case .monospace:
+            return .custom("Menlo", size: size)
+        case .sfMono:
+            return .system(size: size, design: .monospaced)
+        case .system:
+            return .system(size: size + 0.5)
         }
     }
 
@@ -153,7 +238,11 @@ struct CommandInputBar: View {
 
     private func handleTabCompletion() {
         let members = store.selectedBuffer?.members ?? []
-        if let completed = NickCompleter.complete(input: inputText, members: members) {
+        if let completed = NickCompleter.complete(
+            input: inputText,
+            members: members,
+            startOfLineSuffix: store.preferences.nickCompletionSuffix
+        ) {
             inputText = completed
         }
     }

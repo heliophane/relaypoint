@@ -5,7 +5,8 @@ import SwiftUI
 struct MemberListView: View {
     @Bindable var store: RelaypointStore
     @Environment(\.colorScheme) private var colorScheme
-    @LocalState private var filterText = ""
+    @LocalState private var showFilter: Bool = false
+    @LocalState private var filterText: String = ""
     @LocalState private var selectedNick: String? = nil
 
     var body: some View {
@@ -21,33 +22,55 @@ struct MemberListView: View {
         }
 
         VStack(spacing: 0) {
-            // HexChat / XChat Aqua top ops + total counter anchored strictly to top
-            HStack {
+            // Classic XChat Aqua top ops + total counter header with subtle filter toggle
+            HStack(spacing: 4) {
                 Text("\(opCount) ops, \(members.count) total")
-                    .font(.caption.weight(.semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+
                 Spacer()
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
-            .padding(.bottom, 6)
 
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                TextField("Filter nicks…", text: $filterText)
-                    .textFieldStyle(.plain)
-                    .font(.caption)
+                Button {
+                    withAnimation(.snappy(duration: 0.14)) {
+                        showFilter.toggle()
+                        if !showFilter {
+                            filterText = ""
+                        }
+                    }
+                } label: {
+                    Image(systemName: showFilter ? "xmark.circle.fill" : "magnifyingglass")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(showFilter ? Color.accentColor : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(showFilter ? "Hide Nick Filter" : "Filter Channel Users")
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .padding(.horizontal, 8)
-            .padding(.bottom, 6)
+            .frame(height: 26)
+            .background(.bar)
 
-            Divider().opacity(0.45)
+            if showFilter {
+                HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    TextField("Filter nicks…", text: $filterText)
+                        .textFieldStyle(.plain)
+                        .font(.caption)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .stroke(Color.primary.opacity(0.14), lineWidth: 0.75)
+                }
+                .padding(.horizontal, 6)
+                .padding(.bottom, 5)
+            }
+
+            Divider()
 
             if filtered.isEmpty {
                 VStack(spacing: 6) {
@@ -60,64 +83,77 @@ struct MemberListView: View {
                 }
                 .padding(.top, 28)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .background(Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.35 : 0.7))
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
+                    LazyVStack(alignment: .leading, spacing: 0.5) {
                         ForEach(filtered) { member in
                             memberRow(member)
                         }
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 3)
                 }
                 .scrollContentBackground(.hidden)
-                .liquidSoftScrollEdges([.top, .bottom])
+                .background(Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.35 : 0.7))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
 
-            Divider().opacity(0.45)
-
-            // Classic HexChat 2-column quick action grid anchored to bottom
-            let hasChannel = store.selectedBuffer?.kind == .channel
-            let nick = targetMember?.nick
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
-                quickActionButton("Op", disabled: !hasChannel || nick == nil) {
-                    if let chan = store.selectedBuffer?.name, let n = nick {
-                        store.sendUserInput("/mode \(chan) +o \(n)")
-                    }
-                }
-                quickActionButton("DeOp", disabled: !hasChannel || nick == nil) {
-                    if let chan = store.selectedBuffer?.name, let n = nick {
-                        store.sendUserInput("/mode \(chan) -o \(n)")
-                    }
-                }
-                quickActionButton("Kick", disabled: !hasChannel || nick == nil) {
-                    if let chan = store.selectedBuffer?.name, let n = nick {
-                        store.sendUserInput("/kick \(chan) \(n)")
-                    }
-                }
-                quickActionButton("Whois", disabled: nick == nil) {
-                    if let n = nick {
-                        store.sendUserInput("/whois \(n)")
-                    }
-                }
-                quickActionButton("Dialog", disabled: nick == nil) {
-                    if let srvId = store.selectedServer?.config.id, let n = nick {
-                        store.openDirectMessage(serverId: srvId, nick: n)
-                    }
-                }
-                quickActionButton("Copy", disabled: nick == nil) {
-                    if let m = targetMember {
-                        let mask = (m.user != nil && m.host != nil)
-                            ? "\(m.nick)!\(m.user!)@\(m.host!)"
-                            : m.nick
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(mask, forType: .string)
-                    }
-                }
+            if store.preferences.showLagMeters || store.preferences.showUserlistButtons {
+                Divider()
             }
-            .padding(8)
+
+            if store.preferences.showLagMeters {
+                lagAndActivityMeters
+                    .padding(.horizontal, 8)
+                    .padding(.top, 6)
+                    .padding(.bottom, store.preferences.showUserlistButtons ? 4 : 8)
+            }
+
+            if store.preferences.showUserlistButtons {
+                // Classic XChat Aqua 2x3 action button grid (Clear / Dialog / Ban / Kick / Op / DeOp)
+                let hasChannel = store.selectedBuffer?.kind == .channel
+                let hasBuffer = store.selectedBuffer != nil
+                let nick = targetMember?.nick
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)],
+                    spacing: 5
+                ) {
+                    quickActionButton("Clear", disabled: !hasBuffer) {
+                        store.clearCurrentBuffer()
+                    }
+                    quickActionButton("Dialog", disabled: nick == nil) {
+                        if let srvId = store.selectedServer?.config.id, let n = nick {
+                            store.openDirectMessage(serverId: srvId, nick: n)
+                        }
+                    }
+                    quickActionButton("Ban", disabled: !hasChannel || targetMember == nil) {
+                        if let member = targetMember {
+                            store.banMember(member)
+                        }
+                    }
+                    quickActionButton("Kick", disabled: !hasChannel || nick == nil) {
+                        if let chan = store.selectedBuffer?.name, let n = nick {
+                            store.sendUserInput("/kick \(chan) \(n)")
+                        }
+                    }
+                    quickActionButton("Op", disabled: !hasChannel || nick == nil) {
+                        if let chan = store.selectedBuffer?.name, let n = nick {
+                            store.sendUserInput("/mode \(chan) +o \(n)")
+                        }
+                    }
+                    quickActionButton("DeOp", disabled: !hasChannel || nick == nil) {
+                        if let chan = store.selectedBuffer?.name, let n = nick {
+                            store.sendUserInput("/mode \(chan) -o \(n)")
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+                .padding(.top, store.preferences.showLagMeters ? 2 : 8)
+            }
         }
+        .background(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.5 : 0.72))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onChange(of: store.selectedBuffer?.id) { _, _ in
             selectedNick = nil
@@ -125,66 +161,135 @@ struct MemberListView: View {
     }
 
     @ViewBuilder
+    private var lagAndActivityMeters: some View {
+        let insp = store.selectedInspector
+        let lastRtt = insp?.latency.lastRttMs
+        let avgRtt = insp?.latency.avgRttMs
+        let lagFraction: Double = {
+            guard let rtt = lastRtt else { return 0.0 }
+            // Logarithmic scale from 1ms..2000ms so typical IRC RTT (10-120ms) stays clearly legible.
+            return min(1.0, max(0.08, log10(Double(max(1, rtt))) / log10(2000.0)))
+        }()
+        let lagColor: Color = {
+            guard let rtt = lastRtt else { return .secondary.opacity(0.3) }
+            if rtt < 120 { return .green }
+            if rtt < 350 { return .orange }
+            return .red
+        }()
+        let lagHelp: String = {
+            if let rtt = lastRtt {
+                if let avg = avgRtt {
+                    return "Lagometer: \(rtt) ms (avg \(avg) ms)"
+                }
+                return "Lagometer: \(rtt) ms"
+            }
+            return "Lagometer: Waiting for server PING/PONG"
+        }()
+
+        let mps = insp?.msgsPerSec ?? 0
+        let activityFraction = min(1.0, max(mps > 0 ? 0.08 : 0.0, mps / 25.0))
+        let activityHelp = String(
+            format: "Channel/Server Activity: %.1f msg/s (RX %llu / TX %llu lines)",
+            mps,
+            insp?.rxLines ?? 0,
+            insp?.txLines ?? 0
+        )
+
+        VStack(spacing: 4) {
+            aquaMeterBar(fraction: lagFraction, fillColor: lagColor)
+                .help(lagHelp)
+
+            aquaMeterBar(fraction: activityFraction, fillColor: Color.accentColor)
+                .help(activityHelp)
+        }
+    }
+
+    @ViewBuilder
+    private func aquaMeterBar(fraction: Double, fillColor: Color) -> some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .fill(Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.7 : 0.9))
+
+                if fraction > 0 {
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [fillColor.opacity(0.85), fillColor],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(width: max(4, geo.size.width * fraction))
+                }
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .stroke(Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.18), lineWidth: 0.75)
+            }
+        }
+        .frame(height: 7)
+    }
+
+    @ViewBuilder
     private func quickActionButton(_ title: String, disabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.caption)
+                .font(.system(size: 11, weight: .medium))
                 .lineLimit(1)
                 .frame(maxWidth: .infinity)
         }
-        .liquidGlassButton()
-        .controlSize(.small)
+        .buttonStyle(AquaBevelButtonStyle())
         .disabled(disabled)
     }
 
     @ViewBuilder
     private func memberRow(_ member: MemberInfo) -> some View {
         let isSelected = selectedNick?.caseInsensitiveCompare(member.nick) == .orderedSame
-        let orbColor = prefixOrbColor(for: member.prefixes)
 
-        HStack(spacing: 6) {
-            if let orbColor {
-                Circle()
-                    .fill(orbColor)
-                    .frame(width: 7, height: 7)
-            } else {
-                Color.clear
-                    .frame(width: 7, height: 7)
+        let textColor: Color = {
+            if isSelected { return .white }
+            if member.isAway { return .secondary }
+            if store.preferences.colorizeUserlistNicks {
+                return NickColor.color(for: member.nick, colorScheme: colorScheme)
+            }
+            return .primary
+        }()
+
+        HStack(spacing: 5) {
+            if store.preferences.showUserlistOrbs {
+                AquaStatusOrb(prefixes: member.prefixes, size: 8.5)
             }
 
-            if !member.prefixes.isEmpty {
+            if store.preferences.showUserlistPrefixes && !member.prefixes.isEmpty {
                 Text(member.prefixes)
-                    .font(.system(.caption2, design: .monospaced).bold())
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(isSelected ? Color.white.opacity(0.9) : Color.secondary)
                     .fixedSize(horizontal: true, vertical: false)
             }
 
             Text(member.nick)
-                .font(.callout)
-                .foregroundStyle(
-                    isSelected
-                        ? Color.white
-                        : (member.isAway ? Color.secondary : NickColor.color(for: member.nick, colorScheme: colorScheme))
-                )
+                .font(.system(size: 12))
+                .foregroundStyle(textColor)
                 .lineLimit(1)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 3)
 
             if member.isAway {
                 Image(systemName: "moon.zzz.fill")
-                    .font(.caption2)
-                    .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
+                    .font(.system(size: 9))
+                    .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary.opacity(0.7))
             } else if member.account != nil {
                 Image(systemName: "checkmark.seal.fill")
-                    .font(.caption2)
-                    .foregroundStyle(isSelected ? .white.opacity(0.85) : Color.accentColor.opacity(0.65))
+                    .font(.system(size: 9))
+                    .foregroundStyle(isSelected ? .white.opacity(0.85) : Color.accentColor.opacity(0.55))
             }
         }
         .padding(.horizontal, 6)
-        .padding(.vertical, 3.5)
+        .padding(.vertical, 2.5)
         .background {
             if isSelected {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
                     .fill(Color.accentColor)
             }
         }
@@ -210,7 +315,11 @@ struct MemberListView: View {
                     Divider()
                     Button("Op (+o)") { store.sendUserInput("/mode \(chan) +o \(member.nick)") }
                     Button("DeOp (-o)") { store.sendUserInput("/mode \(chan) -o \(member.nick)") }
+                    Button("Voice (+v)") { store.sendUserInput("/mode \(chan) +v \(member.nick)") }
+                    Button("DeVoice (-v)") { store.sendUserInput("/mode \(chan) -v \(member.nick)") }
+                    Divider()
                     Button("Kick") { store.sendUserInput("/kick \(chan) \(member.nick)") }
+                    Button("Ban (+b)") { store.banMember(member) }
                 }
                 if let u = member.user, let h = member.host {
                     Divider()
@@ -221,13 +330,6 @@ struct MemberListView: View {
                 }
             }
         }
-    }
-
-    private func prefixOrbColor(for prefixes: String) -> Color? {
-        if prefixes.contains("~") || prefixes.contains("&") { return .purple }
-        if prefixes.contains("@") { return .green }
-        if prefixes.contains("%") || prefixes.contains("+") { return .blue }
-        return nil
     }
 
     private func tooltipText(for member: MemberInfo) -> String {

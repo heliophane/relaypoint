@@ -8,6 +8,7 @@ struct ServerSidebarView: View {
     let onOpenQuickSwitcher: () -> Void
     var onOpenSettings: () -> Void = {}
 
+    @Environment(\.colorScheme) private var colorScheme
     @LocalState private var expandedServers: Set<String> = []
     @LocalState private var hoveredServerId: String? = nil
     @LocalState private var joinPromptServerId: String? = nil
@@ -155,9 +156,7 @@ struct ServerSidebarView: View {
                 }
                 .buttonStyle(.plain)
 
-                Circle()
-                    .fill(statusColor(server.phase))
-                    .frame(width: 7, height: 7)
+                AquaConnectionOrb(phase: server.phase, size: 7.5)
 
                 Text(server.config.name)
                     .font(.callout.weight(.semibold))
@@ -255,8 +254,9 @@ struct ServerSidebarView: View {
             && store.selectedBuffer?.name.caseInsensitiveCompare(buffer.name) == .orderedSame
 
         let textColor: Color = {
-            if buffer.mentionCount > 0 { return .red }
-            if buffer.unreadCount > 0 { return .orange }
+            if isSelected { return .white }
+            if buffer.mentionCount > 0 { return AquaAccent.mentionColor(colorScheme) }
+            if buffer.unreadCount > 0 { return AquaAccent.unreadDataColor(colorScheme) }
             if !buffer.joined { return .secondary }
             return .primary
         }()
@@ -264,12 +264,12 @@ struct ServerSidebarView: View {
         HStack(spacing: 6) {
             Image(systemName: iconName(for: buffer.kind))
                 .font(.caption)
-                .foregroundStyle(isSelected ? Color.accentColor : textColor.opacity(0.75))
+                .foregroundStyle(isSelected ? Color.white.opacity(0.9) : textColor.opacity(0.78))
                 .frame(width: 14)
 
             Text(buffer.name)
                 .font(.callout)
-                .fontWeight(buffer.mentionCount > 0 || isSelected ? .semibold : .regular)
+                .fontWeight(buffer.mentionCount > 0 || isSelected ? .semibold : (buffer.unreadCount > 0 ? .medium : .regular))
                 .foregroundStyle(textColor)
                 .lineLimit(1)
 
@@ -280,16 +280,16 @@ struct ServerSidebarView: View {
                     .font(.caption2.bold())
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
-                    .background(Color.red, in: Capsule())
+                    .background(isSelected ? Color.white.opacity(0.24) : AquaAccent.mentionColor(colorScheme), in: Capsule())
                     .foregroundStyle(.white)
                     .fixedSize(horizontal: true, vertical: false)
             } else if buffer.unreadCount > 0 {
                 Text("\(buffer.unreadCount)")
-                    .font(.caption2.weight(.medium))
+                    .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
-                    .background(Color.orange.opacity(0.22), in: Capsule())
-                    .foregroundStyle(.orange)
+                    .background(isSelected ? Color.white.opacity(0.22) : AquaAccent.unreadDataColor(colorScheme).opacity(0.16), in: Capsule())
+                    .foregroundStyle(isSelected ? Color.white : AquaAccent.unreadDataColor(colorScheme))
                     .fixedSize(horizontal: true, vertical: false)
             }
         }
@@ -298,8 +298,8 @@ struct ServerSidebarView: View {
         .padding(.vertical, 4)
         .background {
             if isSelected {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.18))
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .fill(AquaAccent.activeTabGradient)
             }
         }
         .contentShape(Rectangle())
