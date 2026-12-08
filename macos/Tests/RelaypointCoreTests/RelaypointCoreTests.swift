@@ -34,6 +34,11 @@ struct RelaypointCoreTests {
             NickColor.color(for: "alice", colorScheme: .dark)
                 == NickColor.color(for: "alice", colorScheme: .dark)
         )
+        let darkNs1 = NickColor.nsColor(for: "alice", isDark: true)
+        let darkNs2 = NickColor.nsColor(for: "ALICE", isDark: true)
+        let lightNs = NickColor.nsColor(for: "alice", isDark: false)
+        #expect(darkNs1 == darkNs2)
+        #expect(darkNs1.brightnessComponent > lightNs.brightnessComponent)
     }
 
     @Test
@@ -110,5 +115,99 @@ struct RelaypointCoreTests {
             ).isEmpty
         }
         #expect(searchReady, "FTS5 search should index and find Burst #300")
+    }
+
+    @Test
+    @MainActor
+    func credentialPreservationNickServAuthAndPersistedPreferences() throws {
+        let tempDbUrl = FileManager.default.temporaryDirectory
+            .appendingPathComponent("relaypoint-swift-m1-\(UUID().uuidString).sqlite3")
+        defer { try? FileManager.default.removeItem(at: tempDbUrl) }
+
+        func waitUntil(_ store: RelaypointStore, timeout: TimeInterval, _ predicate: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                store.drainPendingEvents()
+                if predicate() { return true }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            return false
+        }
+
+        do {
+            let store = try RelaypointStore(
+                dbPath: tempDbUrl.path,
+                defaultNick: "swifttest",
+                disableOsVault: true
+            )
+
+            let mockCfg = ServerConfig(
+                id: "swift-nickserv",
+                name: "Swift NickServ Lab",
+                host: "loopback.relaypoint.local",
+                port: 6697,
+                useTls: false,
+                verifyTls: false,
+                nick: "swifttest",
+                authMethod: .nickServ,
+                saslMechanism: .auto,
+                saslUsername: "",
+                saslPassword: "relaypoint-demo",
+                serverPassword: "bouncer-pw",
+                autoConnect: true,
+                autoJoin: ["#relaypoint"],
+                isMock: true
+            )
+            store.addOrUpdateServer(mockCfg, isNew: true)
+
+            let authed = waitUntil(store, timeout: 5.0) {
+                guard let srv = store.servers.first(where: { $0.config.id == "swift-nickserv" }),
+                      let insp = store.inspectorsByServer["swift-nickserv"]
+                else { return false }
+                return srv.phase == .connected
+                    && insp.authenticatedAccount == "swifttest"
+                    && insp.authStatus.contains("NickServ")
+            }
+            #expect(authed, "NickServ mock server should identify using blank-username nick fallback")
+
+            let added = try #require(store.servers.first(where: { $0.config.id == "swift-nickserv" }))
+            #expect(added.config.hasSaslPassword)
+            #expect(added.config.hasServerPassword)
+            #expect(added.config.saslPassword.isEmpty)
+            #expect(added.config.serverPassword.isEmpty)
+            #expect(store.inspectorsByServer["swift-nickserv"]?.secretBackend == "MemorySecretStore")
+
+            // Update with blank password preserves stored secrets
+            var updatePreserve = added.config
+            updatePreserve.realname = "Updated Swift User"
+            store.addOrUpdateServer(updatePreserve, isNew: false)
+            let preserved = waitUntil(store, timeout: 2.0) {
+                store.servers.first(where: { $0.config.id == "swift-nickserv" })?.config.realname == "Updated Swift User"
+            }
+            #expect(preserved)
+            #expect(store.servers.first(where: { $0.config.id == "swift-nickserv" })?.config.hasSaslPassword == true)
+            #expect(store.servers.first(where: { $0.config.id == "swift-nickserv" })?.config.hasServerPassword == true)
+
+            // Clear SASL password explicitly
+            var updateClear = try #require(store.servers.first(where: { $0.config.id == "swift-nickserv" })).config
+            updateClear.clearSaslPassword = true
+            store.addOrUpdateServer(updateClear, isNew: false)
+            let cleared = waitUntil(store, timeout: 2.0) {
+                store.servers.first(where: { $0.config.id == "swift-nickserv" })?.config.hasSaslPassword == false
+            }
+            #expect(cleared)
+
+            // Persist preferences including highlight keywords
+            store.preferences.highlightKeywords = ["deploy", "libera"]
+            store.savePreferences()
+        }
+
+        // Reopen DB in a fresh store and confirm persisted preferences survive restart
+        let reopened = try RelaypointStore(
+            dbPath: tempDbUrl.path,
+            defaultNick: "swifttest",
+            disableOsVault: true
+        )
+        #expect(reopened.preferences.highlightKeywords == ["deploy", "libera"])
     }
 }

@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
-use relaypoint_irc::SaslMechanism;
+use relaypoint_irc::{AuthMethod, SaslMechanism};
 use relaypoint_storage::{
-    HistoryQuery, Storage, StoredChannelSettings, StoredMessage, StoredServerConfig,
+    open_secret_store, sasl_secret_account, server_pass_secret_account, HistoryQuery,
+    MemorySecretStore, SecretStore, Storage, StoredChannelSettings, StoredMessage,
+    StoredServerConfig,
 };
 
 fn sample_server(id: &str) -> StoredServerConfig {
@@ -20,9 +22,13 @@ fn sample_server(id: &str) -> StoredServerConfig {
         alt_nick: "alex_".to_string(),
         username: "alex".to_string(),
         realname: "Alex".to_string(),
+        auth_method: AuthMethod::SaslOrNickServ,
         sasl_mechanism: SaslMechanism::ScramSha256,
         sasl_username: "alex".to_string(),
-        sasl_password: "secret".to_string(),
+        sasl_password: String::new(),
+        sasl_password_ref: Some(sasl_secret_account(id)),
+        server_password_ref: Some(server_pass_secret_account(id)),
+        nickserv_service: "NickServ".to_string(),
         auto_connect: true,
         auto_join: vec!["#relaypoint".to_string(), "#rust".to_string()],
         is_mock: false,
@@ -173,4 +179,46 @@ fn batch_insert_500_messages_redaction_reactions_and_fts_search() {
         })
         .unwrap();
     assert!(!after_redact.iter().any(|h| h.msgid.as_deref() == Some("msg-10")));
+}
+
+#[test]
+fn memory_secret_store_preferences_and_legacy_password_migration() {
+    // Ephemeral vault (`open_secret_store(false)`) must stay completely in-memory
+    let store = open_secret_store(false);
+    assert_eq!(store.backend_name(), "MemorySecretStore");
+
+    let mem = MemorySecretStore::new();
+    let sasl_key = sasl_secret_account("srv-legacy");
+    let pass_key = server_pass_secret_account("srv-legacy");
+    assert_eq!(mem.get_secret(&sasl_key).unwrap(), None);
+    mem.set_secret(&sasl_key, "hunter2").unwrap();
+    mem.set_secret(&pass_key, "bouncerpass").unwrap();
+    assert_eq!(mem.get_secret(&sasl_key).unwrap().as_deref(), Some("hunter2"));
+    assert_eq!(mem.get_secret(&pass_key).unwrap().as_deref(), Some("bouncerpass"));
+    mem.delete_secret(&pass_key).unwrap();
+    assert_eq!(mem.get_secret(&pass_key).unwrap(), None);
+
+    // Preferences & legacy schema migration simulation
+    let db = Storage::open_in_memory().unwrap();
+    db.set_preference("user_preferences", r#"{"highlightKeywords":["deploy","urgent"]}"#)
+        .unwrap();
+    assert_eq!(
+        db.get_preference("user_preferences").unwrap().as_deref(),
+        Some(r#"{"highlightKeywords":["deploy","urgent"]}"#)
+    );
+
+    let mut legacy = sample_server("srv-legacy");
+    legacy.sasl_password = "legacy-plaintext-password".into();
+    legacy.sasl_password_ref = None;
+    legacy.auth_method = AuthMethod::NickServ;
+    legacy.nickserv_service = "AuthServ".into();
+    db.upsert_server(&legacy).unwrap();
+
+    db.scrub_legacy_sasl_password("srv-legacy", &sasl_key).unwrap();
+    let list = db.list_servers().unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].sasl_password.is_empty());
+    assert_eq!(list[0].sasl_password_ref.as_deref(), Some(sasl_key.as_str()));
+    assert_eq!(list[0].auth_method, AuthMethod::NickServ);
+    assert_eq!(list[0].nickserv_service, "AuthServ");
 }

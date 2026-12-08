@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
-use relaypoint_irc::{ActiveBatchSummary, CapPhase, SaslMechanism, StandardReplyLevel};
-use relaypoint_storage::StoredServerConfig;
+use relaypoint_irc::{ActiveBatchSummary, AuthMethod, CapPhase, SaslMechanism, StandardReplyLevel};
+use relaypoint_storage::{
+    sasl_secret_account, server_pass_secret_account, StoredServerConfig,
+};
 use serde::{Deserialize, Serialize};
 
 /// Engine startup configuration passed as JSON to `rp_engine_create`.
@@ -13,6 +15,8 @@ pub struct EngineConfig {
     pub default_nick: String,
     #[serde(default)]
     pub skip_default_seed: bool,
+    #[serde(default)]
+    pub disable_os_vault: bool,
 }
 
 fn default_nick_fallback() -> String {
@@ -36,16 +40,49 @@ pub struct ServerConfig {
     pub alt_nick: String,
     pub username: String,
     pub realname: String,
+    #[serde(default)]
+    pub auth_method: AuthMethod,
     pub sasl_mechanism: SaslMechanism,
     pub sasl_username: String,
+    #[serde(default)]
     pub sasl_password: String,
+    #[serde(default)]
+    pub clear_sasl_password: bool,
+    #[serde(default)]
+    pub has_sasl_password: bool,
+    #[serde(default)]
+    pub server_password: String,
+    #[serde(default)]
+    pub clear_server_password: bool,
+    #[serde(default)]
+    pub has_server_password: bool,
+    #[serde(default = "default_nickserv_service")]
+    pub nickserv_service: String,
     pub auto_connect: bool,
     pub auto_join: Vec<String>,
     pub is_mock: bool,
 }
 
+fn default_nickserv_service() -> String {
+    "NickServ".to_string()
+}
+
+impl ServerConfig {
+    /// Returns a redacted copy safe for serialization in snapshots and UI events.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        copy.sasl_password.clear();
+        copy.server_password.clear();
+        copy.clear_sasl_password = false;
+        copy.clear_server_password = false;
+        copy
+    }
+}
+
 impl From<StoredServerConfig> for ServerConfig {
     fn from(s: StoredServerConfig) -> Self {
+        let has_sasl = s.sasl_password_ref.is_some() || !s.sasl_password.is_empty();
+        let has_pass = s.server_password_ref.is_some();
         Self {
             id: s.id,
             name: s.name,
@@ -60,9 +97,16 @@ impl From<StoredServerConfig> for ServerConfig {
             alt_nick: s.alt_nick,
             username: s.username,
             realname: s.realname,
+            auth_method: s.auth_method,
             sasl_mechanism: s.sasl_mechanism,
             sasl_username: s.sasl_username,
-            sasl_password: s.sasl_password,
+            sasl_password: String::new(),
+            clear_sasl_password: false,
+            has_sasl_password: has_sasl,
+            server_password: String::new(),
+            clear_server_password: false,
+            has_server_password: has_pass,
+            nickserv_service: s.nickserv_service,
             auto_connect: s.auto_connect,
             auto_join: s.auto_join,
             is_mock: s.is_mock,
@@ -86,9 +130,21 @@ impl From<&ServerConfig> for StoredServerConfig {
             alt_nick: s.alt_nick.clone(),
             username: s.username.clone(),
             realname: s.realname.clone(),
+            auth_method: s.auth_method,
             sasl_mechanism: s.sasl_mechanism,
             sasl_username: s.sasl_username.clone(),
-            sasl_password: s.sasl_password.clone(),
+            sasl_password: String::new(),
+            sasl_password_ref: s
+                .has_sasl_password
+                .then(|| sasl_secret_account(&s.id)),
+            server_password_ref: s
+                .has_server_password
+                .then(|| server_pass_secret_account(&s.id)),
+            nickserv_service: if s.nickserv_service.trim().is_empty() {
+                default_nickserv_service()
+            } else {
+                s.nickserv_service.trim().to_string()
+            },
             auto_connect: s.auto_connect,
             auto_join: s.auto_join.clone(),
             is_mock: s.is_mock,
@@ -313,6 +369,9 @@ pub struct ServerInspectorSnapshot {
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub msgs_per_sec: f64,
+    pub auth_status: String,
+    pub authenticated_account: Option<String>,
+    pub secret_backend: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,6 +390,8 @@ pub struct ServerSnapshot {
 pub struct EngineSnapshot {
     pub servers: Vec<ServerSnapshot>,
     pub version: String,
+    #[serde(default)]
+    pub preferences_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -415,6 +476,12 @@ pub enum EngineCommand {
     ClearRawLog {
         server_id: String,
     },
+    SavePreferences {
+        preferences_json: String,
+    },
+    SetHighlightKeywords {
+        keywords: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -476,6 +543,9 @@ pub enum EngineEvent {
         is_direct_message: bool,
     },
     ServerAdded {
+        server: ServerSnapshot,
+    },
+    ServerUpdated {
         server: ServerSnapshot,
     },
     ServerRemoved {

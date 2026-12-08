@@ -2,20 +2,22 @@ import AppKit
 import RelaypointCore
 import SwiftUI
 
+private extension NSAttributedString.Key {
+    static let relaypointMessageId = NSAttributedString.Key("RelaypointMessageId")
+    static let relaypointHighlight = NSAttributedString.Key("RelaypointHighlight")
+}
+
 struct ChatTimelineView: View {
     @Bindable var store: RelaypointStore
 
     @Environment(\.colorScheme) private var colorScheme
-    @LocalState private var hoveredMessageId: String? = nil
-    @LocalState private var stickToBottom: Bool = true
-
-    private var gutterWidth: CGFloat {
-        store.preferences.compactTypography ? 174 : 192
-    }
+    @LocalState private var isAtBottom: Bool = true
+    @LocalState private var scrollToBottomTrigger: Int = 0
 
     var body: some View {
         let buffer = store.selectedBuffer
         let messages = visibleMessages(buffer?.messages ?? [])
+        let bufferKey = buffer.map { "\($0.serverId)\0\($0.name)" } ?? ""
 
         VStack(spacing: 0) {
             if let err = store.lastBannerError {
@@ -38,56 +40,44 @@ struct ChatTimelineView: View {
                 .padding(.top, 6)
             }
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: store.preferences.compactTypography ? 1 : 3) {
-                        ForEach(messages) { msg in
-                            messageRow(msg)
-                                .id(msg.id)
-                        }
-                        Color.clear
-                            .frame(height: 1)
-                            .id("bottom-anchor")
+            IrcTranscriptView(
+                bufferKey: bufferKey,
+                messages: messages,
+                colorScheme: colorScheme,
+                compactTypography: store.preferences.compactTypography,
+                timestampStyle: store.preferences.timestampStyle,
+                showJoinPartQuit: store.preferences.showJoinPartQuit,
+                fontStyle: store.preferences.fontStyle,
+                scrollToBottomTrigger: scrollToBottomTrigger,
+                isAtBottom: $isAtBottom,
+                onReply: { msg in
+                    store.replyTargetMessage = msg
+                },
+                onReact: { msg, emoji in
+                    store.sendReaction(to: msg, emoji: emoji)
+                },
+                onRedact: { msg in
+                    store.redactMessage(msg)
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .liquidSoftScrollEdges([.top, .bottom])
+            .overlay(alignment: .bottomTrailing) {
+                if !isAtBottom && !messages.isEmpty {
+                    Button {
+                        isAtBottom = true
+                        scrollToBottomTrigger &+= 1
+                    } label: {
+                        Label("Latest", systemImage: "arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
-                    .padding(.vertical, 6)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(alignment: .leading) {
-                    // Continuous HexChat / XChat Aqua vertical gutter separator
-                    Rectangle()
-                        .fill(IrcEventPalette.dividerColor(colorScheme))
-                        .frame(width: 1)
-                        .padding(.leading, gutterWidth)
-                }
-                .liquidSoftScrollEdges([.top, .bottom])
-                .onChange(of: messages.last?.id) { _, _ in
-                    if stickToBottom {
-                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                    }
-                }
-                .onChange(of: buffer?.id) { _, _ in
-                    stickToBottom = true
-                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                }
-                .overlay(alignment: .bottomTrailing) {
-                    if messages.count > 30 {
-                        Button {
-                            stickToBottom = true
-                            withAnimation(.snappy(duration: 0.2)) {
-                                proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                            }
-                        } label: {
-                            Label("Latest", systemImage: "arrow.down")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                        .buttonStyle(.plain)
-                        .liquidGlassCapsule(interactive: true)
-                        .padding(.trailing, 14)
-                        .padding(.bottom, 10)
-                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsule(interactive: true)
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 10)
                 }
             }
         }
@@ -101,263 +91,841 @@ struct ChatTimelineView: View {
             $0.kind != .join && $0.kind != .part && $0.kind != .quit
         }
     }
+}
 
-    private var bodyFont: Font {
-        let size: CGFloat = store.preferences.compactTypography ? 11.5 : 12.5
-        switch store.preferences.fontStyle {
-        case .monospace:
-            return .system(size: size, design: .monospaced)
-        case .system:
-            return .system(size: size + 0.5, design: .default)
+private struct TranscriptRenderStyle: Equatable {
+    let isDark: Bool
+    let compactTypography: Bool
+    let timestampStyle: TimestampFormatStyle
+    let showJoinPartQuit: Bool
+    let fontStyle: TranscriptFontStyle
+
+    var gutterWidth: CGFloat {
+        compactTypography ? 184 : 204
+    }
+}
+
+private struct MessageFingerprint: Equatable {
+    let id: String
+    let redacted: Bool
+    let isHighlight: Bool
+    let reactionSignature: String
+
+    init(_ msg: ChatMessage) {
+        self.id = msg.id
+        self.redacted = msg.redacted
+        self.isHighlight = msg.isHighlight
+        if msg.reactions.isEmpty {
+            self.reactionSignature = ""
+        } else {
+            self.reactionSignature = msg.reactions
+                .map { "\($0.emoji):\($0.nicks.count)" }
+                .joined(separator: ",")
         }
     }
+}
 
-    private var gutterFont: Font {
-        let size: CGFloat = store.preferences.compactTypography ? 11.0 : 12.0
-        return .system(size: size, design: .monospaced)
+private struct IrcTranscriptView: NSViewRepresentable {
+    let bufferKey: String
+    let messages: [ChatMessage]
+    let colorScheme: ColorScheme
+    let compactTypography: Bool
+    let timestampStyle: TimestampFormatStyle
+    let showJoinPartQuit: Bool
+    let fontStyle: TranscriptFontStyle
+    let scrollToBottomTrigger: Int
+    @Binding var isAtBottom: Bool
+
+    let onReply: (ChatMessage) -> Void
+    let onReact: (ChatMessage, String) -> Void
+    let onRedact: (ChatMessage) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
     }
 
-    @ViewBuilder
-    private func messageRow(_ msg: ChatMessage) -> some View {
-        let isHovered = hoveredMessageId == msg.id
-        let formattedTime = TimestampFormatterCache.formatChat(msg.timestampMs, style: store.preferences.timestampStyle)
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = .textBackgroundColor
 
-        HStack(alignment: .firstTextBaseline, spacing: 0) {
-            // Left Gutter: Timestamp + Right-aligned Nick / Event Symbol
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("[\(formattedTime)]")
-                    .font(gutterFont)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+        // Explicit TextKit 1 stack so layoutManager and background drawing remain predictable.
+        let textStorage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        textStorage.addLayoutManager(layoutManager)
+        let textContainer = NSTextContainer(
+            size: NSSize(width: 600, height: CGFloat.greatestFiniteMagnitude)
+        )
+        textContainer.widthTracksTextView = true
+        textContainer.heightTracksTextView = false
+        textContainer.lineFragmentPadding = 0
+        layoutManager.addTextContainer(textContainer)
 
-                Spacer(minLength: 4)
+        let textView = IrcTranscriptTextView(frame: .zero, textContainer: textContainer)
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isRichText = true
+        textView.allowsUndo = false
+        textView.drawsBackground = true
+        textView.backgroundColor = .textBackgroundColor
+        textView.usesFindBar = true
+        textView.isIncrementalSearchingEnabled = true
+        textView.isAutomaticLinkDetectionEnabled = false
+        textView.textContainerInset = NSSize(width: 0, height: 6)
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.linkTextAttributes = [
+            .foregroundColor: NSColor.linkColor,
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .cursor: NSCursor.pointingHand,
+        ]
+        textView.actionDelegate = context.coordinator
 
-                gutterNickLabel(msg)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+        scrollView.documentView = textView
+        context.coordinator.attach(scrollView: scrollView, textView: textView)
+        context.coordinator.update(from: self, scrollView: scrollView, textView: textView)
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = scrollView.documentView as? IrcTranscriptTextView else { return }
+
+        let contentWidth = scrollView.contentSize.width
+        if contentWidth > 10, abs(textView.frame.width - contentWidth) > 0.5 {
+            textView.setFrameSize(NSSize(width: contentWidth, height: textView.frame.height))
+            textView.textContainer?.containerSize = NSSize(
+                width: contentWidth,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+        }
+
+        context.coordinator.update(from: self, scrollView: scrollView, textView: textView)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var parent: IrcTranscriptView
+        weak var scrollView: NSScrollView?
+        weak var textView: IrcTranscriptTextView?
+
+        private var renderedBufferKey: String?
+        private var renderedStyle: TranscriptRenderStyle?
+        private var renderedFingerprints: [MessageFingerprint] = []
+        private var messageLookup: [String: ChatMessage] = [:]
+        private var lastScrollTrigger: Int = 0
+        private var contextTargetMessage: ChatMessage?
+
+        nonisolated(unsafe) private var boundsObserver: NSObjectProtocol?
+
+        init(parent: IrcTranscriptView) {
+            self.parent = parent
+        }
+
+        deinit {
+            if let boundsObserver {
+                NotificationCenter.default.removeObserver(boundsObserver)
             }
-            .padding(.leading, 10)
-            .padding(.trailing, 10)
-            .frame(width: gutterWidth, alignment: .trailing)
+        }
 
-            // Right Column: Message Body + Reply Quote + Reactions
-            VStack(alignment: .leading, spacing: 3) {
-                if let replyNick = msg.replyPreviewNick ?? msg.replyToMsgid {
-                    HStack(spacing: 5) {
-                        RoundedRectangle(cornerRadius: 1)
-                            .fill(Color.accentColor.opacity(0.7))
-                            .frame(width: 2, height: 12)
-                        Text("↩ \(replyNick):")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                        if let preview = msg.replyPreviewText {
-                            Text(preview)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
+        func attach(scrollView: NSScrollView, textView: IrcTranscriptTextView) {
+            self.scrollView = scrollView
+            self.textView = textView
+            scrollView.contentView.postsBoundsChangedNotifications = true
+            boundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.syncAtBottomState()
+                }
+            }
+        }
+
+        func message(withId id: String) -> ChatMessage? {
+            messageLookup[id]
+        }
+
+        func buildContextMenu(for msg: ChatMessage?, in textView: IrcTranscriptTextView) -> NSMenu? {
+            contextTargetMessage = msg
+            let menu = NSMenu()
+
+            if textView.selectedRange().length > 0 {
+                let copyItem = NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+                copyItem.target = textView
+                menu.addItem(copyItem)
+            }
+
+            if let msg {
+                let copyText = NSMenuItem(
+                    title: "Copy Message Text",
+                    action: #selector(copyMessageTextAction),
+                    keyEquivalent: ""
+                )
+                copyText.target = self
+                menu.addItem(copyText)
+
+                let copyLine = NSMenuItem(
+                    title: "Copy Full Line",
+                    action: #selector(copyFullLineAction),
+                    keyEquivalent: ""
+                )
+                copyLine.target = self
+                menu.addItem(copyLine)
+
+                if msg.msgid != nil {
+                    let copyMsgId = NSMenuItem(
+                        title: "Copy Message ID",
+                        action: #selector(copyMessageIdAction),
+                        keyEquivalent: ""
+                    )
+                    copyMsgId.target = self
+                    menu.addItem(copyMsgId)
                 }
 
-                messageBodyContent(msg)
+                menu.addItem(.separator())
 
-                if !msg.reactions.isEmpty {
-                    LiquidGlassCluster(spacing: 4) {
-                        HStack(spacing: 5) {
-                            ForEach(msg.reactions) { reaction in
-                                Button {
-                                    store.sendReaction(to: msg, emoji: reaction.emoji)
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Text(reaction.emoji).font(.caption2)
-                                        Text("\(reaction.nicks.count)")
-                                            .font(.caption2.monospacedDigit().weight(.semibold))
-                                    }
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                }
-                                .buttonStyle(.plain)
-                                .liquidGlassCapsule(tint: .accentColor, interactive: true)
-                                .help(reaction.nicks.joined(separator: ", "))
-                            }
-                        }
+                let replyItem = NSMenuItem(
+                    title: "Reply (+reply)",
+                    action: #selector(replyToMessageAction),
+                    keyEquivalent: ""
+                )
+                replyItem.target = self
+                menu.addItem(replyItem)
+
+                if msg.msgid != nil && !msg.redacted {
+                    let reactThumb = NSMenuItem(
+                        title: "React 👍",
+                        action: #selector(reactThumbAction),
+                        keyEquivalent: ""
+                    )
+                    reactThumb.target = self
+                    menu.addItem(reactThumb)
+
+                    let reactRocket = NSMenuItem(
+                        title: "React 🚀",
+                        action: #selector(reactRocketAction),
+                        keyEquivalent: ""
+                    )
+                    reactRocket.target = self
+                    menu.addItem(reactRocket)
+
+                    let reactHeart = NSMenuItem(
+                        title: "React ❤️",
+                        action: #selector(reactHeartAction),
+                        keyEquivalent: ""
+                    )
+                    reactHeart.target = self
+                    menu.addItem(reactHeart)
+
+                    if msg.isSelf {
+                        menu.addItem(.separator())
+                        let redactItem = NSMenuItem(
+                            title: "Redact Message",
+                            action: #selector(redactMessageAction),
+                            keyEquivalent: ""
+                        )
+                        redactItem.target = self
+                        menu.addItem(redactItem)
                     }
-                    .padding(.top, 1)
                 }
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 14)
-            .frame(maxWidth: .infinity, alignment: .leading)
+
+            menu.addItem(.separator())
+            let selectAllItem = NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+            selectAllItem.target = textView
+            menu.addItem(selectAllItem)
+
+            return menu
         }
-        .padding(.vertical, store.preferences.compactTypography ? 1 : 2)
-        .background(rowBackground(msg, isHovered: isHovered))
-        .overlay(alignment: .trailing) {
-            if isHovered, msg.msgid != nil, !msg.redacted {
-                hoverActions(for: msg)
-                    .padding(.trailing, 10)
+
+        @objc private func copyMessageTextAction() {
+            guard let msg = contextTargetMessage else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(msg.content, forType: .string)
+        }
+
+        @objc private func copyFullLineAction() {
+            guard let msg = contextTargetMessage else { return }
+            let time = TimestampFormatterCache.formatChat(msg.timestampMs, style: parent.timestampStyle)
+            let nick = TranscriptFormatter.plainNickLabel(for: msg)
+            let line = "[\(time)] \(nick) \(msg.content)"
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(line, forType: .string)
+        }
+
+        @objc private func copyMessageIdAction() {
+            guard let msgid = contextTargetMessage?.msgid else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(msgid, forType: .string)
+        }
+
+        @objc private func replyToMessageAction() {
+            guard let msg = contextTargetMessage else { return }
+            parent.onReply(msg)
+        }
+
+        @objc private func reactThumbAction() {
+            guard let msg = contextTargetMessage else { return }
+            parent.onReact(msg, "👍")
+        }
+
+        @objc private func reactRocketAction() {
+            guard let msg = contextTargetMessage else { return }
+            parent.onReact(msg, "🚀")
+        }
+
+        @objc private func reactHeartAction() {
+            guard let msg = contextTargetMessage else { return }
+            parent.onReact(msg, "❤️")
+        }
+
+        @objc private func redactMessageAction() {
+            guard let msg = contextTargetMessage else { return }
+            parent.onRedact(msg)
+        }
+
+        func update(from view: IrcTranscriptView, scrollView: NSScrollView, textView: IrcTranscriptTextView) {
+            let style = TranscriptRenderStyle(
+                isDark: view.colorScheme == .dark,
+                compactTypography: view.compactTypography,
+                timestampStyle: view.timestampStyle,
+                showJoinPartQuit: view.showJoinPartQuit,
+                fontStyle: view.fontStyle
+            )
+
+            let appearanceChanged = textView.isDarkTheme != style.isDark || textView.gutterWidth != style.gutterWidth
+            textView.isDarkTheme = style.isDark
+            textView.gutterWidth = style.gutterWidth
+            if appearanceChanged {
+                textView.needsDisplay = true
+            }
+
+            let bufferChanged = renderedBufferKey != view.bufferKey
+            let styleChanged = renderedStyle != style
+            let newFingerprints = view.messages.map(MessageFingerprint.init)
+
+            var needsScrollToBottom = false
+            if view.scrollToBottomTrigger != lastScrollTrigger {
+                lastScrollTrigger = view.scrollToBottomTrigger
+                needsScrollToBottom = true
+            }
+
+            if !bufferChanged && !styleChanged && newFingerprints == renderedFingerprints {
+                if needsScrollToBottom {
+                    scrollToBottom(scrollView: scrollView, textView: textView)
+                    updateIsAtBottomBinding(true)
+                }
+                return
+            }
+
+            let wasAtBottom = computeIsAtBottom(scrollView: scrollView, textView: textView)
+            messageLookup = Dictionary(
+                view.messages.map { ($0.id, $0) },
+                uniquingKeysWith: { _, latest in latest }
+            )
+
+            let canIncrementalAppend = !bufferChanged
+                && !styleChanged
+                && newFingerprints.count > renderedFingerprints.count
+                && Array(newFingerprints.prefix(renderedFingerprints.count)) == renderedFingerprints
+
+            if canIncrementalAppend, let storage = textView.textStorage {
+                let appendedMessages = view.messages[renderedFingerprints.count...]
+                let chunk = NSMutableAttributedString()
+                if storage.length > 0 {
+                    chunk.append(NSAttributedString(string: "\n"))
+                }
+                for (offset, msg) in appendedMessages.enumerated() {
+                    if offset > 0 {
+                        chunk.append(NSAttributedString(string: "\n"))
+                    }
+                    chunk.append(TranscriptFormatter.format(message: msg, style: style))
+                }
+                storage.beginEditing()
+                storage.append(chunk)
+                storage.endEditing()
+
+                if (wasAtBottom && NSEvent.pressedMouseButtons == 0) || needsScrollToBottom {
+                    scrollToBottom(scrollView: scrollView, textView: textView)
+                    updateIsAtBottomBinding(true)
+                } else {
+                    syncAtBottomState()
+                }
+            } else if let storage = textView.textStorage {
+                let savedSelection = bufferChanged ? [] : textView.selectedRanges
+                let savedClipOrigin = scrollView.contentView.bounds.origin
+
+                let rebuilt = TranscriptFormatter.formatAll(messages: view.messages, style: style)
+                storage.beginEditing()
+                storage.setAttributedString(rebuilt)
+                storage.endEditing()
+
+                if bufferChanged || wasAtBottom || needsScrollToBottom {
+                    if bufferChanged {
+                        textView.setSelectedRanges([], affinity: .downstream, stillSelecting: false)
+                    } else {
+                        restoreSelection(savedSelection, in: textView, maxLength: storage.length)
+                    }
+                    scrollToBottom(scrollView: scrollView, textView: textView)
+                    updateIsAtBottomBinding(true)
+                    if bufferChanged {
+                        let expectedKey = view.bufferKey
+                        DispatchQueue.main.async { [weak self, weak scrollView, weak textView] in
+                            guard let self, let scrollView, let textView else { return }
+                            guard self.renderedBufferKey == expectedKey else { return }
+                            self.scrollToBottom(scrollView: scrollView, textView: textView)
+                            self.updateIsAtBottomBinding(true)
+                        }
+                    }
+                } else {
+                    restoreSelection(savedSelection, in: textView, maxLength: storage.length)
+                    scrollView.contentView.scroll(to: savedClipOrigin)
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                    syncAtBottomState()
+                }
+            }
+
+            renderedBufferKey = view.bufferKey
+            renderedStyle = style
+            renderedFingerprints = newFingerprints
+        }
+
+        private func restoreSelection(_ ranges: [NSValue], in textView: NSTextView, maxLength: Int) {
+            guard !ranges.isEmpty, maxLength > 0 else { return }
+            let clamped: [NSValue] = ranges.compactMap { val in
+                let r = val.rangeValue
+                let loc = min(r.location, maxLength)
+                let len = min(r.length, maxLength - loc)
+                return len > 0 ? NSValue(range: NSRange(location: loc, length: len)) : nil
+            }
+            if !clamped.isEmpty {
+                textView.setSelectedRanges(clamped, affinity: .downstream, stillSelecting: false)
             }
         }
-        .onHover { inside in
-            hoveredMessageId = inside ? msg.id : (hoveredMessageId == msg.id ? nil : hoveredMessageId)
+
+        private func computeIsAtBottom(scrollView: NSScrollView, textView: NSTextView) -> Bool {
+            if let container = textView.textContainer {
+                textView.layoutManager?.ensureLayout(for: container)
+            }
+            let docHeight = textView.frame.height
+            let clipBounds = scrollView.contentView.bounds
+            if docHeight <= clipBounds.height + 8 {
+                return true
+            }
+            return clipBounds.maxY >= docHeight - 28
+        }
+
+        private func scrollToBottom(scrollView: NSScrollView, textView: NSTextView) {
+            if let container = textView.textContainer {
+                textView.layoutManager?.ensureLayout(for: container)
+            }
+            let docHeight = textView.frame.height
+            let clipHeight = scrollView.contentView.bounds.height
+            let targetY = max(0, docHeight - clipHeight)
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+
+        private func syncAtBottomState() {
+            guard let scrollView, let textView else { return }
+            let atBottom = computeIsAtBottom(scrollView: scrollView, textView: textView)
+            updateIsAtBottomBinding(atBottom)
+        }
+
+        private func updateIsAtBottomBinding(_ newValue: Bool) {
+            if parent.isAtBottom != newValue {
+                DispatchQueue.main.async { [parent] in
+                    if parent.isAtBottom != newValue {
+                        parent.isAtBottom = newValue
+                    }
+                }
+            }
         }
     }
+}
 
-    @ViewBuilder
-    private func gutterNickLabel(_ msg: ChatMessage) -> some View {
+private final class IrcTranscriptTextView: NSTextView {
+    var gutterWidth: CGFloat = 204
+    var isDarkTheme: Bool = true
+    weak var actionDelegate: IrcTranscriptView.Coordinator?
+
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+
+        if let layoutManager, let textContainer, let storage = textStorage, storage.length > 0 {
+            let inset = textContainerInset
+            let adjusted = rect.offsetBy(dx: -inset.width, dy: -inset.height)
+            let glyphRange = layoutManager.glyphRange(forBoundingRect: adjusted, in: textContainer)
+            let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+            let highlightColor = IrcEventPalette.nsHighlightBackground(isDark: isDarkTheme)
+
+            storage.enumerateAttribute(.relaypointHighlight, in: charRange, options: []) { value, attrRange, _ in
+                guard (value as? Bool) == true else { return }
+                let attrGlyphs = layoutManager.glyphRange(forCharacterRange: attrRange, actualCharacterRange: nil)
+                let bounding = layoutManager.boundingRect(forGlyphRange: attrGlyphs, in: textContainer)
+                let fillRect = NSRect(
+                    x: 0,
+                    y: bounding.minY + inset.height,
+                    width: bounds.width,
+                    height: bounding.height
+                )
+                if fillRect.intersects(rect) {
+                    highlightColor.setFill()
+                    fillRect.fill()
+                }
+            }
+        }
+
+        IrcEventPalette.nsDividerColor(isDark: isDarkTheme).setFill()
+        NSRect(x: floor(gutterWidth), y: rect.minY, width: 1.0, height: rect.height).fill()
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let targetMsg = message(atWindowPoint: event.locationInWindow)
+        return actionDelegate?.buildContextMenu(for: targetMsg, in: self)
+    }
+
+    private func message(atWindowPoint windowPoint: NSPoint) -> ChatMessage? {
+        guard let storage = textStorage,
+              storage.length > 0,
+              let layoutManager,
+              let textContainer
+        else { return nil }
+
+        let viewPoint = convert(windowPoint, from: nil)
+        let inset = textContainerInset
+        let containerPoint = NSPoint(x: viewPoint.x - inset.width, y: viewPoint.y - inset.height)
+        let usedRect = layoutManager.usedRect(for: textContainer)
+        guard containerPoint.y >= 0, containerPoint.y <= usedRect.maxY + 6 else { return nil }
+
+        var fraction: CGFloat = 0
+        let glyphIndex = layoutManager.glyphIndex(
+            for: containerPoint,
+            in: textContainer,
+            fractionOfDistanceThroughGlyph: &fraction
+        )
+        let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
+        guard charIndex < storage.length else { return nil }
+        guard let msgId = storage.attribute(.relaypointMessageId, at: charIndex, effectiveRange: nil) as? String else {
+            return nil
+        }
+        return actionDelegate?.message(withId: msgId)
+    }
+}
+
+@MainActor
+private enum TranscriptFormatter {
+    private static let linkDetector: NSDataDetector? = try? NSDataDetector(
+        types: NSTextCheckingResult.CheckingType.link.rawValue
+    )
+
+    static func formatAll(messages: [ChatMessage], style: TranscriptRenderStyle) -> NSAttributedString {
+        let output = NSMutableAttributedString()
+        for (idx, msg) in messages.enumerated() {
+            if idx > 0 {
+                output.append(NSAttributedString(string: "\n"))
+            }
+            output.append(format(message: msg, style: style))
+        }
+        return output
+    }
+
+    static func plainNickLabel(for msg: ChatMessage) -> String {
         switch msg.kind {
         case .privmsg:
-            HStack(spacing: 2) {
-                if !msg.senderPrefixes.isEmpty {
-                    Text(msg.senderPrefixes)
-                        .font(gutterFont.bold())
-                        .foregroundStyle(.orange)
-                }
-                Text(msg.senderNick)
-                    .font(gutterFont.weight(msg.isSelf ? .bold : .semibold))
-                    .foregroundStyle(
-                        msg.isSelf
-                            ? Color.accentColor
-                            : NickColor.color(for: msg.senderNick, colorScheme: colorScheme)
-                    )
-            }
+            return "\(msg.senderPrefixes)\(msg.senderNick)"
         case .notice:
-            Text("-\(msg.senderNick)-")
-                .font(gutterFont.weight(.semibold))
-                .foregroundStyle(.orange)
+            return "-\(msg.senderNick)-"
         case .action, .join, .part, .quit, .nick, .topic, .mode, .system, .standardReply:
-            Text("*")
-                .font(gutterFont.bold())
-                .foregroundStyle(eventTextColor(for: msg))
+            return "*"
         }
     }
 
-    @ViewBuilder
-    private func messageBodyContent(_ msg: ChatMessage) -> some View {
+    static func format(message msg: ChatMessage, style: TranscriptRenderStyle) -> NSAttributedString {
+        let gutterWidth = style.gutterWidth
+        let compact = style.compactTypography
+        let isDark = style.isDark
+
+        let gutterSize: CGFloat = compact ? 11.0 : 12.0
+        let bodySize: CGFloat = compact ? 11.5 : 12.5
+
+        let gutterFont = NSFont.monospacedSystemFont(ofSize: gutterSize, weight: .regular)
+        let gutterBoldFont = NSFont.monospacedSystemFont(ofSize: gutterSize, weight: .bold)
+        let gutterSemiboldFont = NSFont.monospacedSystemFont(ofSize: gutterSize, weight: .semibold)
+
+        let bodyFont: NSFont
+        let bodyBoldFont: NSFont
+        switch style.fontStyle {
+        case .monospace:
+            bodyFont = NSFont.monospacedSystemFont(ofSize: bodySize, weight: .regular)
+            bodyBoldFont = NSFont.monospacedSystemFont(ofSize: bodySize, weight: .semibold)
+        case .system:
+            bodyFont = NSFont.systemFont(ofSize: bodySize + 0.5, weight: .regular)
+            bodyBoldFont = NSFont.systemFont(ofSize: bodySize + 0.5, weight: .semibold)
+        }
+        let bodyItalicFont = NSFontManager.shared.convert(bodyFont, toHaveTrait: .italicFontMask)
+        let captionFont = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        let captionSemiboldFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+
+        let mainPara = NSMutableParagraphStyle()
+        mainPara.firstLineHeadIndent = 10
+        mainPara.headIndent = gutterWidth + 12
+        mainPara.tailIndent = -14
+        mainPara.paragraphSpacing = compact ? 2 : 4
+        mainPara.lineSpacing = compact ? 1 : 2
+        mainPara.tabStops = [
+            NSTextTab(textAlignment: .right, location: gutterWidth - 10),
+            NSTextTab(textAlignment: .left, location: gutterWidth + 12),
+        ]
+
+        let result = NSMutableAttributedString()
+
+        // Optional reply preview sub-line
+        if let replyNick = msg.replyPreviewNick ?? msg.replyToMsgid {
+            let replyPara = NSMutableParagraphStyle()
+            replyPara.firstLineHeadIndent = gutterWidth + 12
+            replyPara.headIndent = gutterWidth + 12
+            replyPara.tailIndent = -14
+            replyPara.paragraphSpacing = 1
+
+            let bar = NSAttributedString(
+                string: "▏ ",
+                attributes: [
+                    .font: captionSemiboldFont,
+                    .foregroundColor: NSColor.controlAccentColor.withAlphaComponent(0.75),
+                    .paragraphStyle: replyPara,
+                ]
+            )
+            let header = NSAttributedString(
+                string: "↩ \(replyNick):",
+                attributes: [
+                    .font: captionSemiboldFont,
+                    .foregroundColor: NSColor.controlAccentColor,
+                    .paragraphStyle: replyPara,
+                ]
+            )
+            result.append(bar)
+            result.append(header)
+            if let preview = msg.replyPreviewText, !preview.isEmpty {
+                let singleLine = preview.replacingOccurrences(of: "\n", with: " ")
+                let snippet = singleLine.count > 120 ? String(singleLine.prefix(120)) + "…" : singleLine
+                result.append(NSAttributedString(
+                    string: " \(snippet)",
+                    attributes: [
+                        .font: captionFont,
+                        .foregroundColor: NSColor.secondaryLabelColor,
+                        .paragraphStyle: replyPara,
+                    ]
+                ))
+            }
+            result.append(NSAttributedString(string: "\n"))
+        }
+
+        // Main paragraph: [Timestamp]\t<GutterNick>\t<Body>
+        let formattedTime = TimestampFormatterCache.formatChat(msg.timestampMs, style: style.timestampStyle)
+        let tsString = "[\(formattedTime)]"
+        let tsWidth = (tsString as NSString).size(withAttributes: [.font: gutterFont]).width
+        let maxNickWidth = max(44, gutterWidth - 28 - tsWidth)
+
+        let line = NSMutableAttributedString()
+        line.append(NSAttributedString(
+            string: "\(tsString)\t",
+            attributes: [
+                .font: gutterFont,
+                .foregroundColor: NSColor.tertiaryLabelColor,
+            ]
+        ))
+
+        switch msg.kind {
+        case .privmsg:
+            var remainingWidth = maxNickWidth
+            if !msg.senderPrefixes.isEmpty {
+                let prefixAttr = NSAttributedString(
+                    string: msg.senderPrefixes,
+                    attributes: [
+                        .font: gutterBoldFont,
+                        .foregroundColor: NSColor.systemOrange,
+                    ]
+                )
+                line.append(prefixAttr)
+                remainingWidth = max(24, remainingWidth - prefixAttr.size().width)
+            }
+            let nickFont = msg.isSelf ? gutterBoldFont : gutterSemiboldFont
+            let nickColor = msg.isSelf
+                ? NSColor.controlAccentColor
+                : NickColor.nsColor(for: msg.senderNick, isDark: isDark)
+            let clippedNick = truncateText(msg.senderNick, font: nickFont, maxWidth: remainingWidth)
+            line.append(NSAttributedString(
+                string: clippedNick,
+                attributes: [
+                    .font: nickFont,
+                    .foregroundColor: nickColor,
+                ]
+            ))
+
+        case .notice:
+            let label = "-\(msg.senderNick)-"
+            let clipped = truncateText(label, font: gutterSemiboldFont, maxWidth: maxNickWidth)
+            line.append(NSAttributedString(
+                string: clipped,
+                attributes: [
+                    .font: gutterSemiboldFont,
+                    .foregroundColor: NSColor.systemOrange,
+                ]
+            ))
+
+        case .action, .join, .part, .quit, .nick, .topic, .mode, .system, .standardReply:
+            line.append(NSAttributedString(
+                string: "*",
+                attributes: [
+                    .font: gutterBoldFont,
+                    .foregroundColor: eventNSColor(for: msg.kind, isDark: isDark),
+                ]
+            ))
+        }
+
+        line.append(NSAttributedString(string: "\t", attributes: [.font: bodyFont]))
+
+        // Body content
+        let bodyStartIndex = line.length
         switch msg.kind {
         case .privmsg, .notice:
-            Text(msg.content)
-                .font(bodyFont)
-                .italic(msg.redacted)
-                .foregroundStyle(msg.redacted ? .secondary : .primary)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            line.append(NSAttributedString(
+                string: msg.content,
+                attributes: [
+                    .font: msg.redacted ? bodyItalicFont : bodyFont,
+                    .foregroundColor: msg.redacted ? NSColor.secondaryLabelColor : NSColor.labelColor,
+                ]
+            ))
+            if !msg.redacted {
+                applyLinkAttributes(in: line, range: NSRange(location: bodyStartIndex, length: line.length - bodyStartIndex))
+            }
 
         case .action:
-            (Text("\(msg.senderNick) ")
-                .font(bodyFont.weight(.semibold))
-                .foregroundStyle(NickColor.color(for: msg.senderNick, colorScheme: colorScheme))
-             + Text(msg.content)
-                .font(bodyFont))
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
+            let nickAttr = NSAttributedString(
+                string: "\(msg.senderNick) ",
+                attributes: [
+                    .font: bodyBoldFont,
+                    .foregroundColor: NickColor.nsColor(for: msg.senderNick, isDark: isDark),
+                ]
+            )
+            line.append(nickAttr)
+            let textStart = line.length
+            line.append(NSAttributedString(
+                string: msg.content,
+                attributes: [
+                    .font: bodyFont,
+                    .foregroundColor: NSColor.labelColor,
+                ]
+            ))
+            applyLinkAttributes(in: line, range: NSRange(location: textStart, length: line.length - textStart))
 
         case .standardReply:
-            let badgeColor: Color = switch msg.standardReplyLevel {
-            case .fail: .red
-            case .warn: .orange
-            default: .blue
+            let badgeColor: NSColor = switch msg.standardReplyLevel {
+            case .fail: .systemRed
+            case .warn: .systemOrange
+            default: .systemBlue
             }
-            HStack(spacing: 6) {
-                Text((msg.standardReplyLevel?.rawValue ?? "note").uppercased())
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(badgeColor.opacity(0.2), in: Capsule())
-                    .foregroundStyle(badgeColor)
-                    .fixedSize(horizontal: true, vertical: false)
-                Text(msg.content)
-                    .font(bodyFont)
-                    .textSelection(.enabled)
-            }
+            let levelLabel = "[\((msg.standardReplyLevel?.rawValue ?? "note").uppercased())] "
+            line.append(NSAttributedString(
+                string: levelLabel,
+                attributes: [
+                    .font: gutterBoldFont,
+                    .foregroundColor: badgeColor,
+                ]
+            ))
+            let textStart = line.length
+            line.append(NSAttributedString(
+                string: msg.content,
+                attributes: [
+                    .font: bodyFont,
+                    .foregroundColor: NSColor.labelColor,
+                ]
+            ))
+            applyLinkAttributes(in: line, range: NSRange(location: textStart, length: line.length - textStart))
 
         case .join, .part, .quit, .nick, .topic, .mode, .system:
-            Text(msg.content)
-                .font(bodyFont)
-                .foregroundStyle(eventTextColor(for: msg))
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            line.append(NSAttributedString(
+                string: msg.content,
+                attributes: [
+                    .font: bodyFont,
+                    .foregroundColor: eventNSColor(for: msg.kind, isDark: isDark),
+                ]
+            ))
+            applyLinkAttributes(in: line, range: NSRange(location: bodyStartIndex, length: line.length - bodyStartIndex))
         }
-    }
 
-    private func eventTextColor(for msg: ChatMessage) -> Color {
-        switch msg.kind {
-        case .join: return IrcEventPalette.joinColor(colorScheme)
-        case .part, .quit: return IrcEventPalette.partQuitColor(colorScheme)
-        case .nick: return IrcEventPalette.nickColor(colorScheme)
-        case .mode, .topic: return IrcEventPalette.modeTopicColor(colorScheme)
-        case .standardReply: return .blue
-        default: return .secondary
+        // Inline reactions summary via soft line break so it stays aligned under body text
+        if !msg.reactions.isEmpty {
+            let reactionSummary = msg.reactions
+                .map { "\($0.emoji) \($0.nicks.count)" }
+                .joined(separator: "   ")
+            line.append(NSAttributedString(
+                string: "\u{2028}\(reactionSummary)",
+                attributes: [
+                    .font: captionSemiboldFont,
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                ]
+            ))
         }
-    }
 
-    @ViewBuilder
-    private func hoverActions(for msg: ChatMessage) -> some View {
-        LiquidGlassCluster(spacing: 4) {
-            HStack(spacing: 3) {
-                Button {
-                    store.replyTargetMessage = msg
-                } label: {
-                    Image(systemName: "arrowshape.turn.up.left")
-                        .font(.caption2)
-                }
-                .buttonStyle(.borderless)
-                .help("Reply (+reply)")
+        line.addAttribute(.paragraphStyle, value: mainPara, range: NSRange(location: 0, length: line.length))
+        result.append(line)
 
-                Button {
-                    store.sendReaction(to: msg, emoji: "👍")
-                } label: {
-                    Text("👍").font(.caption2)
-                }
-                .buttonStyle(.borderless)
-                .help("React 👍")
-
-                Button {
-                    store.sendReaction(to: msg, emoji: "🚀")
-                } label: {
-                    Text("🚀").font(.caption2)
-                }
-                .buttonStyle(.borderless)
-                .help("React 🚀")
-
-                if msg.isSelf {
-                    Button {
-                        store.redactMessage(msg)
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.caption2)
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Redact Message")
-                }
-
-                if let msgid = msg.msgid {
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(msgid, forType: .string)
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.caption2)
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Copy msgid: \(msgid)")
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .liquidGlassCapsule(interactive: true)
-            .shadow(color: Color.black.opacity(0.12), radius: 5, y: 1)
-        }
-    }
-
-    private func rowBackground(_ msg: ChatMessage, isHovered: Bool) -> Color {
+        let fullRange = NSRange(location: 0, length: result.length)
+        result.addAttribute(.relaypointMessageId, value: msg.id, range: fullRange)
         if msg.isHighlight {
-            return IrcEventPalette.highlightBackground(colorScheme)
+            result.addAttribute(.relaypointHighlight, value: true, range: fullRange)
         }
-        if isHovered {
-            return Color.primary.opacity(colorScheme == .dark ? 0.04 : 0.03)
+        return result
+    }
+
+    private static func eventNSColor(for kind: MessageKind, isDark: Bool) -> NSColor {
+        switch kind {
+        case .join: return IrcEventPalette.nsJoinColor(isDark: isDark)
+        case .part, .quit: return IrcEventPalette.nsPartQuitColor(isDark: isDark)
+        case .nick: return IrcEventPalette.nsNickColor(isDark: isDark)
+        case .mode, .topic: return IrcEventPalette.nsModeTopicColor(isDark: isDark)
+        case .standardReply: return .systemBlue
+        default: return .secondaryLabelColor
         }
-        return Color.clear
+    }
+
+    private static func truncateText(_ text: String, font: NSFont, maxWidth: CGFloat) -> String {
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        if (text as NSString).size(withAttributes: attrs).width <= maxWidth {
+            return text
+        }
+        var current = text
+        while current.count > 1 {
+            current.removeLast()
+            let candidate = "\(current)…"
+            if (candidate as NSString).size(withAttributes: attrs).width <= maxWidth {
+                return candidate
+            }
+        }
+        return "…"
+    }
+
+    private static func applyLinkAttributes(in attrString: NSMutableAttributedString, range: NSRange) {
+        guard range.length > 4 else { return }
+        let slice = (attrString.string as NSString).substring(with: range)
+        guard slice.contains("://") || slice.contains("www.") || slice.contains("@") else { return }
+        linkDetector?.enumerateMatches(in: attrString.string, options: [], range: range) { match, _, _ in
+            guard let url = match?.url, let matchRange = match?.range else { return }
+            attrString.addAttribute(.link, value: url, range: matchRange)
+        }
     }
 }

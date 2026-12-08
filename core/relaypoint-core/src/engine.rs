@@ -2,14 +2,17 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use relaypoint_irc::{IrcMessage, SaslMechanism};
-use relaypoint_storage::{HistoryQuery, HistorySearchHit, Storage, StoredMessage, StoredReaction};
+use relaypoint_irc::{AuthMethod, IrcMessage, SaslMechanism};
+use relaypoint_storage::{
+    open_secret_store, sasl_secret_account, server_pass_secret_account, HistoryQuery,
+    HistorySearchHit, SecretStore, Storage, StoredMessage, StoredReaction, StoredServerConfig,
+};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::connection::{
-    spawn_server_connection, ConnectionControl, DbWriteOp, EngineSink, ServerRuntime,
-    STATUS_BUFFER,
+    spawn_server_connection, ConnectionControl, DbWriteOp, EngineSink, ResolvedSecrets,
+    ServerRuntime, STATUS_BUFFER,
 };
 use crate::models::{
     BufferKind, ChatMessage, DispatchResult, EngineCommand, EngineConfig, EngineEvent,
@@ -36,13 +39,28 @@ impl WakeTarget {
     }
 }
 
+const PREFS_KEY_USER: &str = "user_preferences";
+
 struct SharedState {
     storage: Storage,
+    os_secrets: Arc<dyn SecretStore>,
+    mock_secrets: Arc<dyn SecretStore>,
+    highlight_keywords: RwLock<Vec<String>>,
     db_tx: mpsc::UnboundedSender<DbWriteOp>,
     servers: RwLock<HashMap<String, Arc<Mutex<ServerRuntime>>>>,
     server_order: RwLock<Vec<String>>,
     outbox: Mutex<VecDeque<EngineEvent>>,
     wake: WakeTarget,
+}
+
+impl SharedState {
+    fn secret_store_for(&self, is_mock: bool) -> &Arc<dyn SecretStore> {
+        if is_mock {
+            &self.mock_secrets
+        } else {
+            &self.os_secrets
+        }
+    }
 }
 
 impl EngineSink for SharedState {
@@ -67,6 +85,35 @@ impl EngineSink for SharedState {
 
     fn lookup_reply_preview(&self, server_id: &str, msgid: &str) -> Option<(String, String)> {
         self.storage.find_by_msgid(server_id, msgid).ok().flatten()
+    }
+
+    fn resolve_secrets(&self, config: &ServerConfig) -> ResolvedSecrets {
+        let store = self.secret_store_for(config.is_mock);
+        let sasl_password = if config.has_sasl_password {
+            store
+                .get_secret(&sasl_secret_account(&config.id))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let server_password = if config.has_server_password {
+            store
+                .get_secret(&server_pass_secret_account(&config.id))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        ResolvedSecrets {
+            sasl_password,
+            server_password,
+            backend_name: store.backend_name().to_string(),
+        }
+    }
+
+    fn highlight_keywords(&self) -> Vec<String> {
+        self.highlight_keywords.read().unwrap().clone()
     }
 }
 
@@ -95,10 +142,18 @@ impl RelaypointEngine {
             config.db_path.clone()
         };
         let storage = Storage::open(&db_path).map_err(|e| format!("Storage init error: {e}"))?;
+        let use_os_vault = db_path != ":memory:"
+            && !config.disable_os_vault
+            && std::env::var_os("RELAYPOINT_DISABLE_KEYCHAIN").is_none();
+        let os_secrets = open_secret_store(use_os_vault);
+        let mock_secrets = open_secret_store(false);
 
         let (db_tx, mut db_rx) = mpsc::unbounded_channel::<DbWriteOp>();
         let shared = Arc::new(SharedState {
             storage,
+            os_secrets,
+            mock_secrets,
+            highlight_keywords: RwLock::new(Vec::new()),
             db_tx,
             servers: RwLock::new(HashMap::new()),
             server_order: RwLock::new(Vec::new()),
@@ -161,6 +216,11 @@ impl RelaypointEngine {
     }
 
     fn bootstrap_servers(&self, config: &EngineConfig) -> Result<(), String> {
+        if let Ok(Some(prefs_json)) = self.shared.storage.get_preference(PREFS_KEY_USER) {
+            let keywords = extract_highlight_keywords(&prefs_json);
+            *self.shared.highlight_keywords.write().unwrap() = keywords;
+        }
+
         let mut stored = self
             .shared
             .storage
@@ -183,9 +243,16 @@ impl RelaypointEngine {
                 alt_nick: format!("{default_nick}_"),
                 username: default_nick.clone(),
                 realname: "Relaypoint Explorer".to_string(),
+                auth_method: AuthMethod::SaslOrNickServ,
                 sasl_mechanism: SaslMechanism::ScramSha256,
                 sasl_username: "demo".to_string(),
                 sasl_password: "relaypoint-demo".to_string(),
+                clear_sasl_password: false,
+                has_sasl_password: true,
+                server_password: String::new(),
+                clear_server_password: false,
+                has_server_password: false,
+                nickserv_service: "NickServ".to_string(),
                 auto_connect: true,
                 auto_join: vec!["#relaypoint".to_string(), "#ircv3-lab".to_string()],
                 is_mock: true,
@@ -204,26 +271,44 @@ impl RelaypointEngine {
                 alt_nick: format!("{default_nick}_"),
                 username: default_nick,
                 realname: "Relaypoint User".to_string(),
+                auth_method: AuthMethod::SaslOrNickServ,
                 sasl_mechanism: SaslMechanism::Auto,
                 sasl_username: String::new(),
                 sasl_password: String::new(),
+                clear_sasl_password: false,
+                has_sasl_password: false,
+                server_password: String::new(),
+                clear_server_password: false,
+                has_server_password: false,
+                nickserv_service: "NickServ".to_string(),
                 auto_connect: false,
                 auto_join: vec!["#libera".to_string()],
                 is_mock: false,
             };
-            self.shared
-                .storage
-                .upsert_server(&(&lab).into())
-                .map_err(|e| e.to_string())?;
-            self.shared
-                .storage
-                .upsert_server(&(&libera).into())
-                .map_err(|e| e.to_string())?;
+            let lab_norm = self.persist_server_and_secrets(lab, None)?;
+            let libera_norm = self.persist_server_and_secrets(libera, None)?;
+            let _ = (lab_norm, libera_norm);
             stored = self.shared.storage.list_servers().map_err(|e| e.to_string())?;
         }
 
         let mut to_autoconnect = Vec::new();
-        for s in stored {
+        for mut s in stored {
+            if !s.sasl_password.is_empty() {
+                let ref_key = s
+                    .sasl_password_ref
+                    .clone()
+                    .unwrap_or_else(|| sasl_secret_account(&s.id));
+                let _ = self
+                    .shared
+                    .secret_store_for(s.is_mock)
+                    .set_secret(&ref_key, &s.sasl_password);
+                let _ = self
+                    .shared
+                    .storage
+                    .scrub_legacy_sasl_password(&s.id, &ref_key);
+                s.sasl_password.clear();
+                s.sasl_password_ref = Some(ref_key);
+            }
             let cfg: ServerConfig = s.into();
             let id = cfg.id.clone();
             let auto = cfg.auto_connect;
@@ -239,9 +324,68 @@ impl RelaypointEngine {
         Ok(())
     }
 
+    fn persist_server_and_secrets(
+        &self,
+        mut config: ServerConfig,
+        existing: Option<&ServerConfig>,
+    ) -> Result<ServerConfig, String> {
+        let store = self.shared.secret_store_for(config.is_mock);
+        let sasl_key = sasl_secret_account(&config.id);
+        let pass_key = server_pass_secret_account(&config.id);
+
+        let has_sasl = if config.clear_sasl_password {
+            store.delete_secret(&sasl_key).map_err(|e| e.to_string())?;
+            false
+        } else if !config.sasl_password.is_empty() {
+            store
+                .set_secret(&sasl_key, &config.sasl_password)
+                .map_err(|e| e.to_string())?;
+            true
+        } else if let Some(prev) = existing {
+            prev.has_sasl_password
+        } else {
+            false
+        };
+
+        let has_server_pass = if config.clear_server_password {
+            store.delete_secret(&pass_key).map_err(|e| e.to_string())?;
+            false
+        } else if !config.server_password.is_empty() {
+            store
+                .set_secret(&pass_key, &config.server_password)
+                .map_err(|e| e.to_string())?;
+            true
+        } else if let Some(prev) = existing {
+            prev.has_server_password
+        } else {
+            false
+        };
+
+        config.has_sasl_password = has_sasl;
+        config.has_server_password = has_server_pass;
+        if config.nickserv_service.trim().is_empty() {
+            config.nickserv_service = "NickServ".to_string();
+        } else {
+            config.nickserv_service = config.nickserv_service.trim().to_string();
+        }
+        let redacted = config.redacted();
+        let stored: StoredServerConfig = (&redacted).into();
+        self.shared
+            .storage
+            .upsert_server(&stored)
+            .map_err(|e| e.to_string())?;
+        Ok(redacted)
+    }
+
     fn register_server_runtime(&self, config: ServerConfig) -> Arc<Mutex<ServerRuntime>> {
+        let config = config.redacted();
         let id = config.id.clone();
-        let mut rt = ServerRuntime::new(config.clone());
+        let secret_backend = self
+            .shared
+            .secret_store_for(config.is_mock)
+            .backend_name()
+            .to_string();
+        let mut rt = ServerRuntime::new(config.clone(), secret_backend);
 
         // Hydrate recent persisted buffers & history from SQLite
         if let Ok(buf_names) = self.shared.storage.list_server_buffers(&id) {
@@ -302,16 +446,19 @@ impl RelaypointEngine {
                 if config.id.trim().is_empty() {
                     config.id = Uuid::new_v4().to_string();
                 }
-                if let Err(e) = self.shared.storage.upsert_server(&(&config).into()) {
-                    return DispatchResult {
-                        ok: false,
-                        error: Some(e.to_string()),
-                        server_id: None,
-                    };
-                }
-                let id = config.id.clone();
-                let auto = config.auto_connect;
-                let arc = self.register_server_runtime(config);
+                let normalized = match self.persist_server_and_secrets(config, None) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return DispatchResult {
+                            ok: false,
+                            error: Some(err),
+                            server_id: None,
+                        };
+                    }
+                };
+                let id = normalized.id.clone();
+                let auto = normalized.auto_connect;
+                let arc = self.register_server_runtime(normalized);
                 let snap = arc.lock().unwrap().to_snapshot();
                 self.shared.emit(EngineEvent::ServerAdded { server: snap });
                 if auto {
@@ -324,17 +471,33 @@ impl RelaypointEngine {
                 }
             }
             EngineCommand::UpdateServer { config } => {
-                if let Err(e) = self.shared.storage.upsert_server(&(&config).into()) {
-                    return DispatchResult {
-                        ok: false,
-                        error: Some(e.to_string()),
-                        server_id: None,
-                    };
-                }
                 let id = config.id.clone();
+                let prev_config = self
+                    .get_server(&id)
+                    .map(|arc| arc.lock().unwrap().config.clone());
+                let normalized = match self.persist_server_and_secrets(config, prev_config.as_ref()) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return DispatchResult {
+                            ok: false,
+                            error: Some(err),
+                            server_id: Some(id),
+                        };
+                    }
+                };
+                let backend = self
+                    .shared
+                    .secret_store_for(normalized.is_mock)
+                    .backend_name()
+                    .to_string();
                 if let Some(arc) = self.get_server(&id) {
-                    let mut rt = arc.lock().unwrap();
-                    rt.config = config;
+                    let snap = {
+                        let mut rt = arc.lock().unwrap();
+                        rt.config = normalized;
+                        rt.secret_backend = backend;
+                        rt.to_snapshot()
+                    };
+                    self.shared.emit(EngineEvent::ServerUpdated { server: snap });
                 }
                 DispatchResult {
                     ok: true,
@@ -343,7 +506,14 @@ impl RelaypointEngine {
                 }
             }
             EngineCommand::RemoveServer { server_id } => {
+                let was_mock = self
+                    .get_server(&server_id)
+                    .map(|arc| arc.lock().unwrap().config.is_mock)
+                    .unwrap_or(false);
                 let _ = self.disconnect_server(&server_id, Some("Server removed".into()));
+                let store = self.shared.secret_store_for(was_mock);
+                let _ = store.delete_secret(&sasl_secret_account(&server_id));
+                let _ = store.delete_secret(&server_pass_secret_account(&server_id));
                 let _ = self.shared.storage.delete_server(&server_id);
                 self.shared.servers.write().unwrap().remove(&server_id);
                 self.shared
@@ -570,6 +740,65 @@ impl RelaypointEngine {
                     }
                 }
             }
+            EngineCommand::SavePreferences { preferences_json } => {
+                let keywords = extract_highlight_keywords(&preferences_json);
+                *self.shared.highlight_keywords.write().unwrap() = keywords;
+                match self
+                    .shared
+                    .storage
+                    .set_preference(PREFS_KEY_USER, &preferences_json)
+                {
+                    Ok(()) => DispatchResult {
+                        ok: true,
+                        error: None,
+                        server_id: None,
+                    },
+                    Err(e) => DispatchResult {
+                        ok: false,
+                        error: Some(e.to_string()),
+                        server_id: None,
+                    },
+                }
+            }
+            EngineCommand::SetHighlightKeywords { keywords } => {
+                let normalized = normalize_keywords(keywords);
+                *self.shared.highlight_keywords.write().unwrap() = normalized.clone();
+                let mut prefs_obj = self
+                    .shared
+                    .storage
+                    .get_preference(PREFS_KEY_USER)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                if let Some(map) = prefs_obj.as_object_mut() {
+                    map.insert(
+                        "highlightKeywords".to_string(),
+                        serde_json::Value::Array(
+                            normalized
+                                .into_iter()
+                                .map(serde_json::Value::String)
+                                .collect(),
+                        ),
+                    );
+                }
+                match self
+                    .shared
+                    .storage
+                    .set_preference(PREFS_KEY_USER, &prefs_obj.to_string())
+                {
+                    Ok(()) => DispatchResult {
+                        ok: true,
+                        error: None,
+                        server_id: None,
+                    },
+                    Err(e) => DispatchResult {
+                        ok: false,
+                        error: Some(e.to_string()),
+                        server_id: None,
+                    },
+                }
+            }
         }
     }
 
@@ -654,9 +883,16 @@ impl RelaypointEngine {
             .filter_map(|id| map.get(id))
             .map(|arc| arc.lock().unwrap().to_snapshot())
             .collect();
+        let preferences_json = self
+            .shared
+            .storage
+            .get_preference(PREFS_KEY_USER)
+            .ok()
+            .flatten();
         EngineSnapshot {
             servers,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            preferences_json,
         }
     }
 
@@ -752,4 +988,31 @@ fn sanitize_nick(raw: &str) -> String {
     } else {
         cleaned
     }
+}
+
+fn normalize_keywords(keywords: Vec<String>) -> Vec<String> {
+    let mut seen = Vec::new();
+    for k in keywords {
+        let trimmed = k.trim().to_string();
+        if !trimmed.is_empty() && !seen.iter().any(|x: &String| x.eq_ignore_ascii_case(&trimmed)) {
+            seen.push(trimmed);
+        }
+    }
+    seen
+}
+
+fn extract_highlight_keywords(prefs_json: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(prefs_json)
+        .ok()
+        .and_then(|v| {
+            v.get("highlightKeywords")?
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+        })
+        .map(normalize_keywords)
+        .unwrap_or_default()
 }

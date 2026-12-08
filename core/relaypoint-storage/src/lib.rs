@@ -1,11 +1,17 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
-use relaypoint_irc::SaslMechanism;
+use relaypoint_irc::{AuthMethod, SaslMechanism};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub mod secrets;
+pub use secrets::{
+    open_secret_store, sasl_secret_account, server_pass_secret_account, MemorySecretStore,
+    SecretStore,
+};
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -13,6 +19,8 @@ pub enum StorageError {
     Sql(#[from] rusqlite::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("secret store error: {0}")]
+    Secret(String),
     #[error("storage mutex poisoned")]
     Poisoned,
 }
@@ -34,12 +42,25 @@ pub struct StoredServerConfig {
     pub alt_nick: String,
     pub username: String,
     pub realname: String,
+    #[serde(default)]
+    pub auth_method: AuthMethod,
     pub sasl_mechanism: SaslMechanism,
     pub sasl_username: String,
+    #[serde(default)]
     pub sasl_password: String,
+    #[serde(default)]
+    pub sasl_password_ref: Option<String>,
+    #[serde(default)]
+    pub server_password_ref: Option<String>,
+    #[serde(default = "default_nickserv_service")]
+    pub nickserv_service: String,
     pub auto_connect: bool,
     pub auto_join: Vec<String>,
     pub is_mock: bool,
+}
+
+fn default_nickserv_service() -> String {
+    "NickServ".to_string()
 }
 
 /// Per-channel persistent user settings.
@@ -179,7 +200,16 @@ impl Storage {
                 auto_connect INTEGER NOT NULL,
                 auto_join_json TEXT NOT NULL,
                 is_mock INTEGER NOT NULL DEFAULT 0,
+                auth_method TEXT NOT NULL DEFAULT 'saslOrNickServ',
+                sasl_password_ref TEXT,
+                server_password_ref TEXT,
+                nickserv_service TEXT NOT NULL DEFAULT 'NickServ',
                 created_at_ms INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+            );
+
+            CREATE TABLE IF NOT EXISTS kv_preferences (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS channel_settings (
@@ -261,6 +291,8 @@ impl Storage {
             END;
             "#,
         )?;
+
+        ensure_server_columns(&conn)?;
         Ok(())
     }
 
@@ -270,7 +302,8 @@ impl Storage {
         let mut stmt = conn.prepare(
             "SELECT id, name, host, port, use_tls, verify_tls, cert_fingerprint_sha256,
                     client_cert_path, client_key_path, nick, alt_nick, username, realname,
-                    sasl_mechanism, sasl_username, sasl_password, auto_connect, auto_join_json, is_mock
+                    sasl_mechanism, sasl_username, sasl_password, auto_connect, auto_join_json, is_mock,
+                    auth_method, sasl_password_ref, server_password_ref, nickserv_service
              FROM servers
              ORDER BY created_at_ms ASC, name ASC",
         )?;
@@ -278,9 +311,11 @@ impl Storage {
         let rows = stmt.query_map([], |row| {
             let mech_raw: String = row.get(13)?;
             let auto_join_json: String = row.get(17)?;
+            let auth_raw: String = row.get(19)?;
             let mech = serde_json::from_str::<SaslMechanism>(&format!("\"{mech_raw}\""))
                 .unwrap_or(SaslMechanism::Auto);
             let auto_join = serde_json::from_str::<Vec<String>>(&auto_join_json).unwrap_or_default();
+            let nickserv_service: String = row.get(22)?;
 
             Ok(StoredServerConfig {
                 id: row.get(0)?,
@@ -296,9 +331,17 @@ impl Storage {
                 alt_nick: row.get(10)?,
                 username: row.get(11)?,
                 realname: row.get(12)?,
+                auth_method: AuthMethod::from_stored(&auth_raw),
                 sasl_mechanism: mech,
                 sasl_username: row.get(14)?,
                 sasl_password: row.get(15)?,
+                sasl_password_ref: row.get(20)?,
+                server_password_ref: row.get(21)?,
+                nickserv_service: if nickserv_service.trim().is_empty() {
+                    default_nickserv_service()
+                } else {
+                    nickserv_service
+                },
                 auto_connect: row.get::<_, i64>(16)? != 0,
                 auto_join,
                 is_mock: row.get::<_, i64>(18)? != 0,
@@ -318,13 +361,20 @@ impl Storage {
         let mech_json = serde_json::to_string(&cfg.sasl_mechanism)?;
         let mech_str = mech_json.trim_matches('"');
         let auto_join_json = serde_json::to_string(&cfg.auto_join)?;
+        let auth_str = cfg.auth_method.as_str();
+        let nickserv = if cfg.nickserv_service.trim().is_empty() {
+            "NickServ"
+        } else {
+            cfg.nickserv_service.trim()
+        };
 
         conn.execute(
             "INSERT INTO servers (
                 id, name, host, port, use_tls, verify_tls, cert_fingerprint_sha256,
                 client_cert_path, client_key_path, nick, alt_nick, username, realname,
-                sasl_mechanism, sasl_username, sasl_password, auto_connect, auto_join_json, is_mock
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                sasl_mechanism, sasl_username, sasl_password, auto_connect, auto_join_json, is_mock,
+                auth_method, sasl_password_ref, server_password_ref, nickserv_service
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 host = excluded.host,
@@ -343,7 +393,11 @@ impl Storage {
                 sasl_password = excluded.sasl_password,
                 auto_connect = excluded.auto_connect,
                 auto_join_json = excluded.auto_join_json,
-                is_mock = excluded.is_mock",
+                is_mock = excluded.is_mock,
+                auth_method = excluded.auth_method,
+                sasl_password_ref = excluded.sasl_password_ref,
+                server_password_ref = excluded.server_password_ref,
+                nickserv_service = excluded.nickserv_service",
             params![
                 cfg.id,
                 cfg.name,
@@ -364,7 +418,49 @@ impl Storage {
                 i64::from(cfg.auto_connect),
                 auto_join_json,
                 i64::from(cfg.is_mock),
+                auth_str,
+                cfg.sasl_password_ref,
+                cfg.server_password_ref,
+                nickserv,
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Scrubs any legacy plaintext `sasl_password` from SQLite after migrating it to the OS vault.
+    pub fn scrub_legacy_sasl_password(
+        &self,
+        server_id: &str,
+        ref_key: &str,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Poisoned)?;
+        conn.execute(
+            "UPDATE servers SET sasl_password = '', sasl_password_ref = ?1 WHERE id = ?2",
+            params![ref_key, server_id],
+        )?;
+        Ok(())
+    }
+
+    /// Reads a persisted JSON/string preference by key.
+    pub fn get_preference(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Poisoned)?;
+        let val = conn
+            .query_row(
+                "SELECT value FROM kv_preferences WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    /// Persists a JSON/string preference value under `key`.
+    pub fn set_preference(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Poisoned)?;
+        conn.execute(
+            "INSERT INTO kv_preferences (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
         )?;
         Ok(())
     }
@@ -717,6 +813,39 @@ fn build_safe_fts_query(raw: &str) -> Option<String> {
     } else {
         Some(tokens.join(" AND "))
     }
+}
+
+fn ensure_server_columns(conn: &Connection) -> Result<(), StorageError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(servers)")?;
+    let existing: HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<HashSet<_>, _>>()?;
+
+    let additions = [
+        (
+            "auth_method",
+            "ALTER TABLE servers ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'saslOrNickServ'",
+        ),
+        (
+            "sasl_password_ref",
+            "ALTER TABLE servers ADD COLUMN sasl_password_ref TEXT",
+        ),
+        (
+            "server_password_ref",
+            "ALTER TABLE servers ADD COLUMN server_password_ref TEXT",
+        ),
+        (
+            "nickserv_service",
+            "ALTER TABLE servers ADD COLUMN nickserv_service TEXT NOT NULL DEFAULT 'NickServ'",
+        ),
+    ];
+
+    for (col, ddl) in additions {
+        if !existing.contains(col) {
+            conn.execute_batch(ddl)?;
+        }
+    }
+    Ok(())
 }
 
 fn escape_like(raw: &str) -> String {

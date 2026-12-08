@@ -215,6 +215,10 @@ impl IrcMessage {
         Self::new("NICK", vec![nick.into()])
     }
 
+    pub fn pass(password: impl Into<String>) -> Self {
+        Self::new("PASS", vec![password.into()])
+    }
+
     pub fn user(username: impl Into<String>, realname: impl Into<String>) -> Self {
         Self::new(
             "USER",

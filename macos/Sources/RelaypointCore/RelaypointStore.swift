@@ -72,13 +72,48 @@ public enum TranscriptFontStyle: String, CaseIterable, Identifiable, Codable, Se
     }
 }
 
-public struct UserPreferences: Codable, Sendable {
+public struct UserPreferences: Codable, Sendable, Equatable {
     public var theme: ThemePreference = .system
     public var compactTypography: Bool = false
     public var timestampStyle: TimestampFormatStyle = .seconds24h
     public var showJoinPartQuit: Bool = true
     public var enableNotifications: Bool = true
     public var fontStyle: TranscriptFontStyle = .monospace
+    public var highlightKeywords: [String] = []
+
+    public init(
+        theme: ThemePreference = .system,
+        compactTypography: Bool = false,
+        timestampStyle: TimestampFormatStyle = .seconds24h,
+        showJoinPartQuit: Bool = true,
+        enableNotifications: Bool = true,
+        fontStyle: TranscriptFontStyle = .monospace,
+        highlightKeywords: [String] = []
+    ) {
+        self.theme = theme
+        self.compactTypography = compactTypography
+        self.timestampStyle = timestampStyle
+        self.showJoinPartQuit = showJoinPartQuit
+        self.enableNotifications = enableNotifications
+        self.fontStyle = fontStyle
+        self.highlightKeywords = highlightKeywords
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case theme, compactTypography, timestampStyle, showJoinPartQuit
+        case enableNotifications, fontStyle, highlightKeywords
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.theme = try c.decodeIfPresent(ThemePreference.self, forKey: .theme) ?? .system
+        self.compactTypography = try c.decodeIfPresent(Bool.self, forKey: .compactTypography) ?? false
+        self.timestampStyle = try c.decodeIfPresent(TimestampFormatStyle.self, forKey: .timestampStyle) ?? .seconds24h
+        self.showJoinPartQuit = try c.decodeIfPresent(Bool.self, forKey: .showJoinPartQuit) ?? true
+        self.enableNotifications = try c.decodeIfPresent(Bool.self, forKey: .enableNotifications) ?? true
+        self.fontStyle = try c.decodeIfPresent(TranscriptFontStyle.self, forKey: .fontStyle) ?? .monospace
+        self.highlightKeywords = try c.decodeIfPresent([String].self, forKey: .highlightKeywords) ?? []
+    }
 }
 
 /// Main-actor reactive store bridging `RelaypointClient` events into SwiftUI / AppKit views.
@@ -112,14 +147,18 @@ public final class RelaypointStore {
     private let maxRawLogPerServer = 4000
     private var burstStartDate: Date?
 
-    public init(dbPath: String? = nil, defaultNick: String? = nil) throws {
+    public init(dbPath: String? = nil, defaultNick: String? = nil, disableOsVault: Bool = false) throws {
         let resolvedDbPath = dbPath ?? Self.defaultDatabasePath()
         let resolvedNick = defaultNick ?? NSUserName()
         self.coreVersion = RelaypointClient.coreVersion()
 
         let box = StoreWakeHolder()
 
-        let cfg = EngineConfig(dbPath: resolvedDbPath, defaultNick: resolvedNick)
+        let cfg = EngineConfig(
+            dbPath: resolvedDbPath,
+            defaultNick: resolvedNick,
+            disableOsVault: disableOsVault
+        )
         self.client = try RelaypointClient(config: cfg) {
             DispatchQueue.main.async {
                 box.store?.scheduleDrain()
@@ -129,6 +168,12 @@ public final class RelaypointStore {
 
         let initial = client.snapshot()
         self.servers = initial.servers
+        if let prefsJson = initial.preferencesJson,
+           let prefsData = prefsJson.data(using: .utf8),
+           let decodedPrefs = try? JSONDecoder().decode(UserPreferences.self, from: prefsData)
+        {
+            self.preferences = decodedPrefs
+        }
         for srv in initial.servers {
             self.inspectorsByServer[srv.config.id] = srv.inspector
             self.rawLogsByServer[srv.config.id] = client.rawLog(serverId: srv.config.id, limit: 500)
@@ -268,14 +313,38 @@ public final class RelaypointStore {
         ))
     }
 
-    public func addOrUpdateServer(_ config: ServerConfig, isNew: Bool) {
+    public func addOrUpdateServer(_ config: ServerConfig, isNew: Bool, connectNow: Bool = false) {
         let cmd: EngineCommand = isNew ? .addServer(config: config) : .updateServer(config: config)
         let res = client.dispatch(cmd)
         if !res.ok {
             lastBannerError = res.error
-        } else if isNew, let newId = res.serverId {
-            selectedServerId = newId
+            return
+        }
+        let targetId = res.serverId ?? config.id
+        if isNew {
+            selectedServerId = targetId
             selectedBufferName = "*status"
+        }
+        if connectNow {
+            connectServer(targetId)
+        }
+    }
+
+    public func savePreferences() {
+        guard let data = try? JSONEncoder().encode(preferences),
+              let json = String(data: data, encoding: .utf8)
+        else { return }
+        let res = client.dispatch(.savePreferences(preferencesJson: json))
+        if !res.ok {
+            lastBannerError = res.error
+        }
+    }
+
+    public func setHighlightKeywords(_ keywords: [String]) {
+        preferences.highlightKeywords = keywords
+        let res = client.dispatch(.setHighlightKeywords(keywords: keywords))
+        if !res.ok {
+            lastBannerError = res.error
         }
     }
 
@@ -554,6 +623,14 @@ public final class RelaypointStore {
 
         case .serverAdded(let server):
             if !servers.contains(where: { $0.config.id == server.config.id }) {
+                servers.append(server)
+            }
+            inspectorsByServer[server.config.id] = server.inspector
+
+        case .serverUpdated(let server):
+            if let sIdx = servers.firstIndex(where: { $0.config.id == server.config.id }) {
+                servers[sIdx] = server
+            } else {
                 servers.append(server)
             }
             inspectorsByServer[server.config.id] = server.inspector

@@ -239,6 +239,14 @@ struct MainWindowView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
+                Button("Edit / Auth…") {
+                    editingServer = srv.config
+                    showAddServer = true
+                }
+                .liquidGlassButton()
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+
                 if srv.phase == .disconnected || srv.phase == .error {
                     Button("Connect") {
                         store.connectServer(srv.config.id)

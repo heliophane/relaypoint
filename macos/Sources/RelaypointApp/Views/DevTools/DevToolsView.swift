@@ -333,6 +333,9 @@ private struct StateInspectorView: View {
                             kvRow("Remote", insp.remoteAddress)
                             kvRow("Nick", insp.currentNick)
                             kvRow("Network", insp.networkName ?? "—")
+                            kvRow("Auth Status", insp.authStatus)
+                            kvRow("Account", insp.authenticatedAccount ?? "Not logged in")
+                            kvRow("Credential Vault", insp.secretBackend)
                             kvRow("Traffic", "RX \(insp.rxLines) lines (\(insp.rxBytes) B) · TX \(insp.txLines) lines")
                             kvRow("Throughput", String(format: "%.1f msg/s", insp.msgsPerSec))
                         }

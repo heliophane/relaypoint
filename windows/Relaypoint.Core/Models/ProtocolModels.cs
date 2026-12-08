@@ -5,7 +5,8 @@ namespace Relaypoint.Core.Models;
 public sealed record EngineConfig(
     [property: JsonPropertyName("dbPath")] string DbPath,
     [property: JsonPropertyName("defaultNick")] string DefaultNick = "relayuser",
-    [property: JsonPropertyName("skipDefaultSeed")] bool SkipDefaultSeed = false
+    [property: JsonPropertyName("skipDefaultSeed")] bool SkipDefaultSeed = false,
+    [property: JsonPropertyName("disableOsVault")] bool DisableOsVault = false
 );
 
 public sealed record ServerConfig(
@@ -22,9 +23,16 @@ public sealed record ServerConfig(
     [property: JsonPropertyName("altNick")] string AltNick,
     [property: JsonPropertyName("username")] string Username,
     [property: JsonPropertyName("realname")] string Realname,
+    [property: JsonPropertyName("authMethod")] string AuthMethod,
     [property: JsonPropertyName("saslMechanism")] string SaslMechanism,
     [property: JsonPropertyName("saslUsername")] string SaslUsername,
     [property: JsonPropertyName("saslPassword")] string SaslPassword,
+    [property: JsonPropertyName("clearSaslPassword")] bool ClearSaslPassword,
+    [property: JsonPropertyName("hasSaslPassword")] bool HasSaslPassword,
+    [property: JsonPropertyName("serverPassword")] string ServerPassword,
+    [property: JsonPropertyName("clearServerPassword")] bool ClearServerPassword,
+    [property: JsonPropertyName("hasServerPassword")] bool HasServerPassword,
+    [property: JsonPropertyName("nickservService")] string NickservService,
     [property: JsonPropertyName("autoConnect")] bool AutoConnect,
     [property: JsonPropertyName("autoJoin")] List<string> AutoJoin,
     [property: JsonPropertyName("isMock")] bool IsMock
@@ -158,7 +166,10 @@ public sealed record ServerInspectorSnapshot(
     [property: JsonPropertyName("txLines")] ulong TxLines,
     [property: JsonPropertyName("rxBytes")] ulong RxBytes,
     [property: JsonPropertyName("txBytes")] ulong TxBytes,
-    [property: JsonPropertyName("msgsPerSec")] double MsgsPerSec
+    [property: JsonPropertyName("msgsPerSec")] double MsgsPerSec,
+    [property: JsonPropertyName("authStatus")] string AuthStatus,
+    [property: JsonPropertyName("authenticatedAccount")] string? AuthenticatedAccount,
+    [property: JsonPropertyName("secretBackend")] string SecretBackend
 );
 
 public sealed record ServerSnapshot(
@@ -172,7 +183,8 @@ public sealed record ServerSnapshot(
 
 public sealed record EngineSnapshot(
     [property: JsonPropertyName("servers")] List<ServerSnapshot> Servers,
-    [property: JsonPropertyName("version")] string Version
+    [property: JsonPropertyName("version")] string Version,
+    [property: JsonPropertyName("preferencesJson")] string? PreferencesJson = null
 );
 
 public sealed record DispatchResult(

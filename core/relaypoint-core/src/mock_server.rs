@@ -17,6 +17,7 @@ struct MockSessionState {
     nick: String,
     username: String,
     account: Option<String>,
+    server_password: Option<String>,
     registered: bool,
     caps_enabled: HashSet<String>,
     joined_channels: HashSet<String>,
@@ -34,6 +35,7 @@ impl MockSessionState {
             nick: config.nick.clone(),
             username: config.username.clone(),
             account: None,
+            server_password: None,
             registered: false,
             caps_enabled: HashSet::new(),
             joined_channels: HashSet::new(),
@@ -72,16 +74,16 @@ pub fn spawn_mock_irc_server(
     stream: DuplexStream,
     mut control_rx: mpsc::UnboundedReceiver<MockAction>,
     config: ServerConfig,
+    expected_password: Option<String>,
 ) {
     tokio::spawn(async move {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let mut lines = BufReader::new(read_half).lines();
         let mut state = MockSessionState::new(&config);
-        let expected_sasl_password = if config.sasl_password.is_empty() {
-            "relaypoint-demo".to_string()
-        } else {
-            config.sasl_password.clone()
-        };
+        let expected_sasl_password = expected_password
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!config.sasl_password.is_empty()).then_some(config.sasl_password.clone()))
+            .unwrap_or_else(|| "relaypoint-demo".to_string());
 
         loop {
             tokio::select! {
@@ -178,6 +180,9 @@ fn handle_client_msg(
                 _ => {}
             }
         }
+        "PASS" => {
+            state.server_password = msg.param(0).map(str::to_string);
+        }
         "AUTHENTICATE" => {
             let arg = msg.param(0).unwrap_or("");
             handle_mock_sasl(arg, state, expected_password, out);
@@ -244,6 +249,38 @@ fn handle_client_msg(
         "PRIVMSG" => {
             let target = msg.param(0).unwrap_or("");
             let text = msg.param(1).unwrap_or("");
+            if target.eq_ignore_ascii_case("NickServ") {
+                let trimmed = text.trim();
+                let rest_after_cmd = trimmed
+                    .strip_prefix("IDENTIFY")
+                    .or_else(|| trimmed.strip_prefix("identify"))
+                    .map(str::trim);
+                if let Some(args) = rest_after_cmd {
+                    let parts: Vec<&str> = args.split_whitespace().collect();
+                    let (account_user, supplied_pw) = match parts.as_slice() {
+                        [pw] => (state.nick.as_str(), *pw),
+                        [acct, pw, ..] => (*acct, *pw),
+                        _ => (state.nick.as_str(), ""),
+                    };
+                    if !supplied_pw.is_empty() && supplied_pw == expected_password {
+                        state.account = Some(account_user.to_string());
+                        let nick = &state.nick;
+                        let user = &state.username;
+                        out.push(format!(
+                            ":{MOCK_SERVER_HOST} 900 {nick} {nick}!{user}@localhost {account_user} :You are now logged in as {account_user}\r\n"
+                        ));
+                        out.push(format!(
+                            ":NickServ!services@services.loopback.local NOTICE {nick} :You are now identified for {account_user}.\r\n"
+                        ));
+                    } else {
+                        out.push(format!(
+                            ":NickServ!services@services.loopback.local NOTICE {} :Invalid password for {account_user}.\r\n",
+                            state.nick
+                        ));
+                    }
+                    return false;
+                }
+            }
             let msgid = state.next_msgid();
             let now = state.now_iso();
 

@@ -18,7 +18,7 @@ pub use isupport::IsupportState;
 pub use message::{format_ctcp_action, parse_ctcp, strip_formatting, CtcpMessage, IrcMessage, ParseError};
 pub use prefix::Prefix;
 pub use sasl::{
-    encode_authenticate_chunks, hmac_sha256, scram_escape_username, SaslCredentials,
+    encode_authenticate_chunks, hmac_sha256, scram_escape_username, AuthMethod, SaslCredentials,
     SaslMechanism, SaslSession, SaslStep,
 };
 pub use tags::{escape_tag_value, unescape_tag_value, IrcTags};
