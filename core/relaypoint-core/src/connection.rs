@@ -317,6 +317,24 @@ impl ServerRuntime {
         self.buffers.get_mut(&key)
     }
 
+    pub fn remove_buffer(&mut self, name: &str) -> Option<BufferState> {
+        let key = self
+            .buffers
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(name))
+            .cloned()?;
+        self.buffers.remove(&key)
+    }
+
+    pub fn mark_channels_unjoined(&mut self) {
+        for buf in self.buffers.values_mut() {
+            if buf.kind == BufferKind::Channel {
+                buf.joined = false;
+                buf.members.clear();
+            }
+        }
+    }
+
     pub fn push_raw_entry(
         &mut self,
         direction: RawDirection,
@@ -463,6 +481,21 @@ impl ServerRuntime {
     }
 }
 
+pub fn mark_channels_unjoined(rt: &mut ServerRuntime) {
+    rt.mark_channels_unjoined();
+}
+
+async fn wait_for_disconnect_or_close(
+    ctrl_rx: &mut mpsc::UnboundedReceiver<ConnectionControl>,
+) {
+    loop {
+        match ctrl_rx.recv().await {
+            Some(ConnectionControl::Disconnect(_)) | None => return,
+            Some(_) => {}
+        }
+    }
+}
+
 /// Spawns the async connection loop (with reconnect backoff) for a server.
 pub fn spawn_server_connection(
     runtime: Arc<Mutex<ServerRuntime>>,
@@ -495,9 +528,29 @@ pub fn spawn_server_connection(
                 (rt.config.clone(), rt.tls.clone(), rt.config.id.clone())
             };
 
+            if let Ok(mut tls) = tls_arc.lock() {
+                tls.enabled = config.use_tls && !config.is_mock;
+                tls.verified = false;
+                tls.pinned_fingerprint = config.cert_fingerprint_sha256.clone();
+                tls.observed_fingerprint = None;
+                tls.fingerprint_matched = None;
+                tls.client_cert_loaded = config
+                    .client_cert_path
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                tls.note = if config.is_mock {
+                    Some("In-process Loopback DuplexStream".to_string())
+                } else {
+                    None
+                };
+            }
+
             let secrets = sink.resolve_secrets(&config);
             {
                 let mut rt = runtime.lock().unwrap();
+                if rt.connection_gen != generation || rt.user_disconnected {
+                    return;
+                }
                 rt.secret_backend = secrets.backend_name.clone();
                 rt.auth_status = if config.auth_method == relaypoint_irc::AuthMethod::None {
                     "Disabled".to_string()
@@ -512,89 +565,136 @@ pub fn spawn_server_connection(
                 } else {
                     "Not configured".to_string()
                 };
+                let conn_msg = if config.is_mock {
+                    "Connecting to loopback harness...".to_string()
+                } else {
+                    let proto = if config.use_tls { "TLS" } else { "plain" };
+                    format!("Connecting to {}:{} ({proto})...", config.host, config.port)
+                };
+                append_status_message_locked(&mut rt, &sink, MessageKind::System, conn_msg);
+                emit_phase_locked(&rt, &sink);
             }
 
-            emit_phase(&runtime, &sink);
-
-            let connect_res = establish_transport(&config, &secrets, &tls_arc, &runtime).await;
-            let connected_ok = match connect_res {
-                Ok(TransportStream::Plain(stream)) => {
-                    backoff_secs = 2;
-                    run_io_loop(
-                        stream,
-                        &runtime,
-                        &sink,
-                        &mut ctrl_rx,
-                        generation,
-                        &config,
-                        &secrets,
-                    )
-                    .await
-                }
-                Ok(TransportStream::Tls(stream)) => {
-                    backoff_secs = 2;
-                    run_io_loop(
-                        *stream,
-                        &runtime,
-                        &sink,
-                        &mut ctrl_rx,
-                        generation,
-                        &config,
-                        &secrets,
-                    )
-                    .await
-                }
-                Ok(TransportStream::Mock(stream)) => {
-                    backoff_secs = 2;
-                    run_io_loop(
-                        stream,
-                        &runtime,
-                        &sink,
-                        &mut ctrl_rx,
-                        generation,
-                        &config,
-                        &secrets,
-                    )
-                    .await
-                }
-                Err(err) => {
-                    append_status_message(
-                        &runtime,
-                        &sink,
-                        MessageKind::System,
-                        format!("Connection error: {err}"),
-                    );
-                    let mut rt = runtime.lock().unwrap();
-                    rt.phase = ConnectionPhase::Error;
-                    rt.reconnect.last_error = Some(err.clone());
-                    sink.emit(EngineEvent::ErrorBanner {
-                        server_id: Some(server_id.clone()),
-                        message: err,
-                    });
-                    emit_phase_locked(&rt, &sink);
-                    false
-                }
+            let connect_res = tokio::select! {
+                res = establish_transport(&config, &secrets, &tls_arc, &runtime, generation) => Some(res),
+                _ = wait_for_disconnect_or_close(&mut ctrl_rx) => None,
             };
 
-            let should_reconnect = {
-                let mut rt = runtime.lock().unwrap();
-                rt.mock_tx = None;
-                if rt.connection_gen != generation || rt.user_disconnected || !rt.reconnect.auto_reconnect {
-                    rt.phase = ConnectionPhase::Disconnected;
-                    rt.conn_tx = None;
-                    emit_phase_locked(&rt, &sink);
-                    false
-                } else {
-                    if !connected_ok {
-                        rt.reconnect.attempt += 1;
-                    } else {
-                        rt.reconnect.attempt = 1;
+            let Some(connect_res) = connect_res else {
+                return;
+            };
+
+            let (should_reconnect, should_append_reconnect_msg) = match connect_res {
+                Ok(stream) => {
+                    {
+                        let rt = runtime.lock().unwrap();
+                        if rt.connection_gen != generation || rt.user_disconnected {
+                            return;
+                        }
                     }
-                    let next_ms = Utc::now().timestamp_millis() + (backoff_secs as i64) * 1000;
-                    rt.reconnect.next_retry_at_ms = Some(next_ms);
-                    rt.phase = ConnectionPhase::Reconnecting;
-                    emit_phase_locked(&rt, &sink);
-                    true
+                    backoff_secs = 2;
+                    let connected_ok = match stream {
+                        TransportStream::Plain(s) => {
+                            run_io_loop(
+                                s,
+                                &runtime,
+                                &sink,
+                                &mut ctrl_rx,
+                                generation,
+                                &config,
+                                &secrets,
+                            )
+                            .await
+                        }
+                        TransportStream::Tls(s) => {
+                            run_io_loop(
+                                *s,
+                                &runtime,
+                                &sink,
+                                &mut ctrl_rx,
+                                generation,
+                                &config,
+                                &secrets,
+                            )
+                            .await
+                        }
+                        TransportStream::Mock(s) => {
+                            run_io_loop(
+                                s,
+                                &runtime,
+                                &sink,
+                                &mut ctrl_rx,
+                                generation,
+                                &config,
+                                &secrets,
+                            )
+                            .await
+                        }
+                    };
+
+                    let mut rt = runtime.lock().unwrap();
+                    if rt.connection_gen != generation {
+                        return;
+                    }
+                    rt.mock_tx = None;
+                    rt.mark_channels_unjoined();
+                    if rt.user_disconnected || !rt.reconnect.auto_reconnect {
+                        rt.phase = ConnectionPhase::Disconnected;
+                        rt.conn_tx = None;
+                        emit_phase_locked(&rt, &sink);
+                        (false, false)
+                    } else {
+                        if !connected_ok {
+                            rt.reconnect.attempt += 1;
+                        } else {
+                            rt.reconnect.attempt = 1;
+                        }
+                        let next_ms = Utc::now().timestamp_millis() + (backoff_secs as i64) * 1000;
+                        rt.reconnect.next_retry_at_ms = Some(next_ms);
+                        rt.phase = ConnectionPhase::Reconnecting;
+                        emit_phase_locked(&rt, &sink);
+                        (true, true)
+                    }
+                }
+                Err(err) => {
+                    let (emit_banner, reconnect_now) = {
+                        let mut rt = runtime.lock().unwrap();
+                        if rt.connection_gen != generation || rt.user_disconnected {
+                            return;
+                        }
+                        append_status_message_locked(
+                            &mut rt,
+                            &sink,
+                            MessageKind::System,
+                            format!("Connection error: {err}"),
+                        );
+                        rt.mock_tx = None;
+                        rt.mark_channels_unjoined();
+                        rt.reconnect.last_error = Some(err.clone());
+                        let emit_banner =
+                            !rt.reconnect.auto_reconnect || rt.reconnect.attempt == 0;
+                        if rt.reconnect.auto_reconnect {
+                            rt.reconnect.attempt += 1;
+                            let next_ms =
+                                Utc::now().timestamp_millis() + (backoff_secs as i64) * 1000;
+                            rt.reconnect.next_retry_at_ms = Some(next_ms);
+                            rt.phase = ConnectionPhase::Reconnecting;
+                            emit_phase_locked(&rt, &sink);
+                            (emit_banner, true)
+                        } else {
+                            rt.phase = ConnectionPhase::Error;
+                            rt.conn_tx = None;
+                            emit_phase_locked(&rt, &sink);
+                            (emit_banner, false)
+                        }
+                    };
+                    if emit_banner {
+                        sink.emit(EngineEvent::ErrorBanner {
+                            server_id: Some(server_id.clone()),
+                            message: err,
+                        });
+                    }
+                    (reconnect_now, reconnect_now)
                 }
             };
 
@@ -602,12 +702,18 @@ pub fn spawn_server_connection(
                 return;
             }
 
-            append_status_message(
-                &runtime,
-                &sink,
-                MessageKind::System,
-                format!("Reconnecting in {backoff_secs}s..."),
-            );
+            if should_append_reconnect_msg {
+                let mut rt = runtime.lock().unwrap();
+                if rt.connection_gen != generation || rt.user_disconnected {
+                    return;
+                }
+                append_status_message_locked(
+                    &mut rt,
+                    &sink,
+                    MessageKind::System,
+                    format!("Reconnecting in {backoff_secs}s..."),
+                );
+            }
 
             // Wait backoff while listening for explicit Disconnect
             let sleep = tokio::time::sleep(Duration::from_secs(backoff_secs));
@@ -619,6 +725,9 @@ pub fn spawn_server_connection(
                         match ctrl {
                             Some(ConnectionControl::Disconnect(_)) | None => {
                                 let mut rt = runtime.lock().unwrap();
+                                if rt.connection_gen != generation {
+                                    return;
+                                }
                                 rt.user_disconnected = true;
                                 rt.phase = ConnectionPhase::Disconnected;
                                 rt.reconnect.next_retry_at_ms = None;
@@ -647,12 +756,16 @@ async fn establish_transport(
     secrets: &ResolvedSecrets,
     tls_arc: &Arc<Mutex<TlsInspectorInfo>>,
     runtime: &Arc<Mutex<ServerRuntime>>,
+    generation: u64,
 ) -> Result<TransportStream, String> {
     if config.is_mock {
         let (client_stream, server_stream) = tokio::io::duplex(256 * 1024);
         let (mock_tx, mock_rx) = mpsc::unbounded_channel();
         {
             let mut rt = runtime.lock().unwrap();
+            if rt.connection_gen != generation || rt.user_disconnected {
+                return Err("Connection cancelled".to_string());
+            }
             rt.mock_tx = Some(mock_tx);
         }
         spawn_mock_irc_server(
@@ -706,11 +819,23 @@ where
 
     {
         let mut rt = runtime.lock().unwrap();
-        if rt.connection_gen != generation {
+        if rt.connection_gen != generation || rt.user_disconnected {
             return false;
         }
         rt.phase = ConnectionPhase::Registering;
         rt.current_nick = config.nick.clone();
+        let reg_msg = if config.is_mock {
+            format!(
+                "Connected to loopback harness; registering as {}...",
+                config.nick
+            )
+        } else {
+            format!(
+                "Connected to {}:{}; registering as {}...",
+                config.host, config.port, config.nick
+            )
+        };
+        append_status_message_locked(&mut rt, sink, MessageKind::System, reg_msg);
         emit_phase_locked(&rt, sink);
     }
 
@@ -1582,10 +1707,35 @@ fn process_incoming_message(
             let alt = {
                 let mut rt = runtime.lock().unwrap();
                 if rt.phase != ConnectionPhase::Connected {
-                    let next_nick = if rt.current_nick == rt.config.alt_nick {
-                        format!("{}_", rt.config.alt_nick)
+                    let alt_cfg = rt.config.alt_nick.trim();
+                    let next_nick = if rt.current_nick.eq_ignore_ascii_case(&rt.config.nick)
+                        && !alt_cfg.is_empty()
+                        && !alt_cfg.eq_ignore_ascii_case(&rt.config.nick)
+                    {
+                        alt_cfg.to_string()
+                    } else if rt.current_nick.len() < 16 {
+                        format!("{}_", rt.current_nick)
                     } else {
-                        rt.config.alt_nick.clone()
+                        let trimmed = rt
+                            .current_nick
+                            .trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+                        let base = if trimmed.is_empty() { "rp" } else { trimmed };
+                        let suffix_num = rt
+                            .current_nick
+                            .chars()
+                            .rev()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect::<String>()
+                            .parse::<u32>()
+                            .unwrap_or(0)
+                            .wrapping_add(1);
+                        let suffix = suffix_num.to_string();
+                        let max_base = 16usize.saturating_sub(suffix.len());
+                        let prefix: String = base.chars().take(max_base).collect();
+                        format!("{prefix}{suffix}")
                     };
                     rt.current_nick = next_nick.clone();
                     Some(next_nick)
@@ -2718,13 +2868,12 @@ fn handle_mode(
     }
 }
 
-pub fn append_status_message(
-    runtime: &Arc<Mutex<ServerRuntime>>,
+pub fn append_status_message_locked(
+    rt: &mut ServerRuntime,
     sink: &Arc<dyn EngineSink>,
     kind: MessageKind,
     text: String,
 ) {
-    let mut rt = runtime.lock().unwrap();
     let server_id = rt.config.id.clone();
     let now_ms = Utc::now().timestamp_millis();
     let (buf, _) = rt.ensure_buffer(STATUS_BUFFER, BufferKind::ServerConsole);
@@ -2736,6 +2885,16 @@ pub fn append_status_message(
         buffer_name: STATUS_BUFFER.to_string(),
         message: chat,
     });
+}
+
+pub fn append_status_message(
+    runtime: &Arc<Mutex<ServerRuntime>>,
+    sink: &Arc<dyn EngineSink>,
+    kind: MessageKind,
+    text: String,
+) {
+    let mut rt = runtime.lock().unwrap();
+    append_status_message_locked(&mut rt, sink, kind, text);
 }
 
 fn system_chat_msg(
@@ -2793,12 +2952,7 @@ fn to_stored_message(msg: &ChatMessage, is_echo: bool) -> StoredMessage {
     }
 }
 
-fn emit_phase(runtime: &Arc<Mutex<ServerRuntime>>, sink: &Arc<dyn EngineSink>) {
-    let rt = runtime.lock().unwrap();
-    emit_phase_locked(&rt, sink);
-}
-
-fn emit_phase_locked(rt: &ServerRuntime, sink: &Arc<dyn EngineSink>) {
+pub fn emit_phase_locked(rt: &ServerRuntime, sink: &Arc<dyn EngineSink>) {
     sink.emit(EngineEvent::ServerPhaseChanged {
         server_id: rt.config.id.clone(),
         phase: rt.phase,

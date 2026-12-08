@@ -61,13 +61,15 @@ struct ServerConfigSheet: View {
             Form {
                 Section("Quick Presets") {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(NetworkPreset.allCases) { preset in
-                                Button(preset.rawValue) {
-                                    applyPreset(preset)
+                        LiquidGlassCluster(spacing: 8) {
+                            HStack(spacing: 8) {
+                                ForEach(NetworkPreset.allCases) { preset in
+                                    Button(preset.rawValue) {
+                                        applyPreset(preset)
+                                    }
+                                    .liquidGlassButton()
+                                    .controlSize(.small)
                                 }
-                                .liquidGlassButton()
-                                .controlSize(.small)
                             }
                         }
                         .padding(.vertical, 2)
@@ -205,23 +207,26 @@ struct ServerConfigSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
 
             Divider().opacity(0.45)
 
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }
+            LiquidGlassCluster(spacing: 8) {
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button("Cancel") { dismiss() }
+                        .liquidGlassButton()
+                    Button(existingConfig == nil ? "Add Server" : "Save") {
+                        save(connectNow: false)
+                    }
                     .liquidGlassButton()
-                Button(existingConfig == nil ? "Add Server" : "Save") {
-                    save(connectNow: false)
+                    .disabled(isSaveDisabled)
+                    Button(existingConfig == nil ? "Add & Connect" : "Save & Connect") {
+                        save(connectNow: true)
+                    }
+                    .liquidGlassButton(prominent: true)
+                    .disabled(isSaveDisabled)
                 }
-                .liquidGlassButton()
-                .disabled(isSaveDisabled)
-                Button(existingConfig == nil ? "Add & Connect" : "Save & Connect") {
-                    save(connectNow: true)
-                }
-                .liquidGlassButton(prominent: true)
-                .disabled(isSaveDisabled)
             }
             .padding()
         }
@@ -340,20 +345,35 @@ struct ServerConfigSheet: View {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let trimmedService = nickservService.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedScheme: String = {
+            let lower = rawHost.lowercased()
+            if lower.hasPrefix("ircs://") {
+                return String(rawHost.dropFirst(7))
+            }
+            if lower.hasPrefix("irc://") {
+                return String(rawHost.dropFirst(6))
+            }
+            return rawHost
+        }()
+        let cleanHost = strippedScheme.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let cleanNick = nick.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAltNick = altNick.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let cfg = ServerConfig(
             id: existingConfig?.id ?? UUID().uuidString,
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-            host: isMock ? "loopback.relaypoint.local" : host.trimmingCharacters(in: .whitespacesAndNewlines),
+            host: isMock ? "loopback.relaypoint.local" : cleanHost,
             port: UInt16(port) ?? 6697,
             useTls: isMock ? false : useTls,
             verifyTls: isMock ? false : verifyTls,
             certFingerprintSha256: pinnedFingerprint.trimmingCharacters(in: .whitespaces).isEmpty ? nil : pinnedFingerprint.trimmingCharacters(in: .whitespaces),
             clientCertPath: clientCertPath.trimmingCharacters(in: .whitespaces).isEmpty ? nil : clientCertPath.trimmingCharacters(in: .whitespaces),
             clientKeyPath: clientKeyPath.trimmingCharacters(in: .whitespaces).isEmpty ? nil : clientKeyPath.trimmingCharacters(in: .whitespaces),
-            nick: nick.trimmingCharacters(in: .whitespaces),
-            altNick: altNick.trimmingCharacters(in: .whitespaces),
-            username: username.trimmingCharacters(in: .whitespaces),
+            nick: cleanNick,
+            altNick: cleanAltNick.isEmpty ? "\(cleanNick)_" : cleanAltNick,
+            username: cleanUsername.isEmpty ? cleanNick : cleanUsername,
             realname: realname,
             authMethod: authMethod,
             saslMechanism: saslMechanism,

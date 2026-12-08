@@ -4,6 +4,7 @@ import SwiftUI
 
 struct DevToolsView: View {
     @Bindable var store: RelaypointStore
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(spacing: 0) {
@@ -55,7 +56,9 @@ struct DevToolsView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
 
-            Divider().opacity(0.45)
+            Rectangle()
+                .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                .frame(height: 0.75)
 
             switch store.devToolsTab {
             case .rawConsole:
@@ -84,7 +87,6 @@ private enum RawFilterChip: String, CaseIterable, Identifiable {
 private struct RawInspectorView: View {
     @Bindable var store: RelaypointStore
     @Environment(\.colorScheme) private var colorScheme
-    @Namespace private var filterNamespace
     @LocalState private var chip: RawFilterChip = .all
     @LocalState private var searchText: String = ""
     @LocalState private var rawSendText: String = ""
@@ -113,30 +115,38 @@ private struct RawInspectorView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LiquidGlassCluster(spacing: 4) {
-                        HStack(spacing: 4) {
-                            ForEach(RawFilterChip.allCases) { item in
-                                let selected = chip == item
-                                Button {
-                                    withAnimation(.snappy(duration: 0.16)) {
-                                        chip = item
-                                    }
-                                } label: {
-                                    Text(item.rawValue)
-                                        .font(.caption2.weight(selected ? .bold : .medium))
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 4)
+                    HStack(spacing: 4) {
+                        ForEach(RawFilterChip.allCases) { item in
+                            let selected = chip == item
+                            Button {
+                                withAnimation(.snappy(duration: 0.16)) {
+                                    chip = item
                                 }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(selected ? .primary : .secondary)
-                                .liquidGlassCapsule(
-                                    tint: selected ? .accentColor : nil,
-                                    interactive: true
-                                )
-                                .liquidGlassID(selected ? "active-raw-chip" : nil, in: filterNamespace)
+                            } label: {
+                                Text(item.rawValue)
+                                    .font(.caption2.weight(selected ? .bold : .medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        selected
+                                            ? Color.accentColor.opacity(0.24)
+                                            : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.055),
+                                        in: Capsule()
+                                    )
+                                    .overlay {
+                                        Capsule()
+                                            .stroke(
+                                                selected
+                                                    ? Color.accentColor.opacity(0.65)
+                                                    : Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.09),
+                                                lineWidth: 0.75
+                                            )
+                                    }
                             }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(selected ? .primary : .secondary)
                         }
                     }
                 }
@@ -152,7 +162,14 @@ private struct RawInspectorView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .frame(width: 170)
-                .background(Color.secondary.opacity(0.12), in: Capsule())
+                .background(
+                    Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06),
+                    in: Capsule()
+                )
+                .overlay {
+                    Capsule()
+                        .stroke(Color.primary.opacity(colorScheme == .dark ? 0.13 : 0.09), lineWidth: 0.75)
+                }
 
                 Button(store.isRawLogPaused ? "Resume" : "Pause") {
                     store.isRawLogPaused.toggle()
@@ -182,7 +199,9 @@ private struct RawInspectorView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
 
-            Divider().opacity(0.35)
+            Rectangle()
+                .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                .frame(height: 0.75)
 
             ScrollViewReader { proxy in
                 ScrollView {
@@ -204,7 +223,9 @@ private struct RawInspectorView: View {
             }
 
             if let entry = selectedEntry, !entry.tags.isEmpty {
-                Divider().opacity(0.35)
+                Rectangle()
+                    .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                    .frame(height: 0.75)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         Text("IRCv3 Tags:")
@@ -226,7 +247,9 @@ private struct RawInspectorView: View {
                 }
             }
 
-            Divider().opacity(0.35)
+            Rectangle()
+                .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                .frame(height: 0.75)
 
             HStack(spacing: 8) {
                 Text("RAW ›")
@@ -320,6 +343,7 @@ private struct RawInspectorView: View {
 
 private struct StateInspectorView: View {
     @Bindable var store: RelaypointStore
+    @Environment(\.colorScheme) private var colorScheme
     @LocalState private var isupportFilter: String = ""
 
     var body: some View {
@@ -450,10 +474,16 @@ private struct StateInspectorView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(
+            Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.04),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                .strokeBorder(
+                    colorScheme == .dark ? Color.white.opacity(0.13) : Color.primary.opacity(0.10),
+                    lineWidth: 0.75
+                )
         }
     }
 

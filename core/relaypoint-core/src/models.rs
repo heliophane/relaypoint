@@ -588,6 +588,10 @@ pub enum EngineEvent {
         server_id: String,
         buffer: BufferSnapshot,
     },
+    BufferRemoved {
+        server_id: String,
+        buffer_name: String,
+    },
     MessageReceived {
         server_id: String,
         buffer_name: String,

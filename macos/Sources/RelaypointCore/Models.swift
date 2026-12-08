@@ -757,6 +757,7 @@ public enum EngineCommand: Encodable, Sendable {
 public enum EngineEvent: Decodable, Sendable {
     case serverPhaseChanged(serverId: String, phase: ConnectionPhase, currentNick: String, isAway: Bool, error: String?)
     case bufferUpdated(serverId: String, buffer: BufferSnapshot)
+    case bufferRemoved(serverId: String, bufferName: String)
     case messageReceived(serverId: String, bufferName: String, message: ChatMessage)
     case messageRedacted(serverId: String, bufferName: String, msgid: String, reason: String?)
     case reactionAdded(serverId: String, bufferName: String, targetMsgid: String, senderNick: String, emoji: String)
@@ -797,6 +798,11 @@ public enum EngineEvent: Decodable, Sendable {
             self = .bufferUpdated(
                 serverId: try c.decode(String.self, forKey: .serverId),
                 buffer: try c.decode(BufferSnapshot.self, forKey: .buffer)
+            )
+        case "bufferRemoved":
+            self = .bufferRemoved(
+                serverId: try c.decode(String.self, forKey: .serverId),
+                bufferName: try c.decode(String.self, forKey: .bufferName)
             )
         case "messageReceived":
             self = .messageReceived(

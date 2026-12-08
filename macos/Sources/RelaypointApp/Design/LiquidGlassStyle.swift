@@ -8,6 +8,97 @@ public enum LiquidGlassVariant: Sendable {
     case clear
 }
 
+enum GlassSurfacePalette {
+    static func glassVariant(for glassStyle: WindowGlassStyle) -> LiquidGlassVariant {
+        glassStyle == .translucent ? .clear : .regular
+    }
+
+    static func transcriptCanvasScrim(
+        colorScheme: ColorScheme,
+        glassStyle: WindowGlassStyle,
+        reduceTransparency: Bool
+    ) -> Color {
+        if reduceTransparency || glassStyle == .solid {
+            return Color(nsColor: .textBackgroundColor).opacity(0.96)
+        }
+        switch glassStyle {
+        case .liquidGlass:
+            return Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.36 : 0.46)
+        case .translucent:
+            return Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.18 : 0.24)
+        case .solid:
+            return Color(nsColor: .textBackgroundColor).opacity(0.96)
+        }
+    }
+
+    static func panelSubtleDivider(_ colorScheme: ColorScheme) -> Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.09)
+    }
+
+    static func insetCardFill(
+        colorScheme: ColorScheme,
+        glassStyle: WindowGlassStyle,
+        reduceTransparency: Bool
+    ) -> Color {
+        if reduceTransparency || glassStyle == .solid {
+            return Color(nsColor: .textBackgroundColor).opacity(0.94)
+        }
+        switch glassStyle {
+        case .liquidGlass:
+            return Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.36 : 0.56)
+        case .translucent:
+            return Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.24 : 0.38)
+        case .solid:
+            return Color(nsColor: .textBackgroundColor).opacity(0.94)
+        }
+    }
+}
+
+private struct VisualEffectBackdrop: NSViewRepresentable {
+    let material: NSVisualEffectView.Material
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.blendingMode = .behindWindow
+        view.state = .followsWindowActiveState
+        view.material = material
+        return view
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        if view.material != material {
+            view.material = material
+        }
+    }
+}
+
+private struct WindowGlassConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> WindowConfiguratorView {
+        WindowConfiguratorView(frame: .zero)
+    }
+
+    func updateNSView(_ nsView: WindowConfiguratorView, context: Context) {
+        nsView.applyWindowConfiguration()
+    }
+}
+
+private final class WindowConfiguratorView: NSView {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyWindowConfiguration()
+    }
+
+    func applyWindowConfiguration() {
+        guard let window else { return }
+        if !window.titlebarAppearsTransparent {
+            window.titlebarAppearsTransparent = true
+        }
+        if window.titlebarSeparatorStyle != .none {
+            window.titlebarSeparatorStyle = .none
+        }
+    }
+}
+
 /// Groups sibling Liquid Glass surfaces inside a unified `GlassEffectContainer` on macOS 26+.
 struct LiquidGlassCluster<Content: View>: View {
     let spacing: CGFloat?
@@ -41,7 +132,9 @@ extension View {
             let base: Glass = (variant == .clear) ? .clear : .regular
             let tinted: Glass = tint.map { base.tint($0) } ?? base
             let resolved: Glass = interactive ? tinted.interactive(true) : tinted
-            self.glassEffect(resolved, in: shape)
+            self
+                .clipShape(shape)
+                .glassEffect(resolved, in: shape)
         } else {
             self
                 .background {
@@ -53,8 +146,16 @@ extension View {
                             }
                         }
                 }
+                .clipShape(shape)
                 .overlay {
-                    shape.stroke(Color.white.opacity(0.18), lineWidth: 0.75)
+                    shape.stroke(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.24), Color.white.opacity(0.06)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.75
+                    )
                 }
         }
     }
@@ -77,6 +178,142 @@ extension View {
     @ViewBuilder
     func liquidGlassCapsule(tint: Color? = nil, interactive: Bool = false) -> some View {
         self.liquidGlassSurface(.regular, tint: tint, interactive: interactive, in: Capsule())
+    }
+
+    @ViewBuilder
+    func liquidWindowBackground(_ style: WindowGlassStyle, reduceTransparency: Bool) -> some View {
+        let configured = self.background(WindowGlassConfigurator())
+        if #available(macOS 15.0, *) {
+            if reduceTransparency || style == .solid {
+                configured
+                    .containerBackground(Color(nsColor: .windowBackgroundColor), for: .window)
+                    .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+            } else if style == .translucent {
+                configured
+                    .containerBackground(.ultraThinMaterial, for: .window)
+                    .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+            } else {
+                configured
+                    .containerBackground(.thinMaterial, for: .window)
+                    .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+            }
+        } else {
+            if reduceTransparency || style == .solid {
+                configured
+                    .background { Color(nsColor: .windowBackgroundColor).ignoresSafeArea() }
+                    .toolbarBackground(.hidden, for: .windowToolbar)
+            } else {
+                configured
+                    .background {
+                        VisualEffectBackdrop(material: style == .translucent ? .hudWindow : .underWindowBackground)
+                            .ignoresSafeArea()
+                    }
+                    .toolbarBackground(.hidden, for: .windowToolbar)
+            }
+        }
+    }
+
+    @ViewBuilder
+    func liquidGlassPanel(
+        cornerRadius: CGFloat = 16,
+        glassStyle: WindowGlassStyle,
+        reduceTransparency: Bool
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if reduceTransparency || glassStyle == .solid {
+            self
+                .background(Color(nsColor: .controlBackgroundColor), in: shape)
+                .clipShape(shape)
+                .overlay {
+                    shape.stroke(Color(nsColor: .separatorColor), lineWidth: 0.75)
+                }
+        } else if #available(macOS 26.0, *) {
+            let glass: Glass = (glassStyle == .translucent) ? .clear : .regular
+            self
+                .clipShape(shape)
+                .glassEffect(glass, in: shape)
+        } else {
+            self
+                .background(.ultraThinMaterial, in: shape)
+                .clipShape(shape)
+                .overlay {
+                    shape.stroke(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.26), Color.white.opacity(0.06)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.75
+                    )
+                }
+                .shadow(color: Color.black.opacity(0.12), radius: 10, y: 2)
+        }
+    }
+
+    @ViewBuilder
+    func liquidGlassBar(
+        cornerRadius: CGFloat = 14,
+        glassStyle: WindowGlassStyle,
+        reduceTransparency: Bool,
+        tint: Color? = nil,
+        interactive: Bool = false
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if reduceTransparency || glassStyle == .solid {
+            self
+                .background {
+                    shape
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .overlay {
+                            if let tint {
+                                shape.fill(tint.opacity(0.12))
+                            }
+                        }
+                }
+                .clipShape(shape)
+                .overlay {
+                    shape.stroke(Color(nsColor: .separatorColor), lineWidth: 0.75)
+                }
+        } else {
+            self.liquidGlassRounded(
+                GlassSurfacePalette.glassVariant(for: glassStyle),
+                tint: tint,
+                interactive: interactive,
+                cornerRadius: cornerRadius
+            )
+        }
+    }
+
+    @ViewBuilder
+    func liquidGlassCapsuleAware(
+        glassStyle: WindowGlassStyle,
+        reduceTransparency: Bool,
+        tint: Color? = nil,
+        interactive: Bool = false
+    ) -> some View {
+        if reduceTransparency || glassStyle == .solid {
+            self
+                .background {
+                    Capsule()
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .overlay {
+                            if let tint {
+                                Capsule().fill(tint.opacity(0.14))
+                            }
+                        }
+                }
+                .clipShape(Capsule())
+                .overlay {
+                    Capsule().stroke(Color(nsColor: .separatorColor), lineWidth: 0.75)
+                }
+        } else {
+            self.liquidGlassSurface(
+                GlassSurfacePalette.glassVariant(for: glassStyle),
+                tint: tint,
+                interactive: interactive,
+                in: Capsule()
+            )
+        }
     }
 
     @ViewBuilder
@@ -111,6 +348,143 @@ extension View {
             self.glassEffectID(id, in: namespace)
         } else {
             self
+        }
+    }
+
+    @ViewBuilder
+    func onMiddleClick(enabled: Bool = true, perform action: @escaping @MainActor () -> Void) -> some View {
+        if enabled {
+            self.overlay {
+                MiddleClickOverlay(action: action)
+            }
+        } else {
+            self
+        }
+    }
+}
+
+private struct MiddleClickOverlay: NSViewRepresentable {
+    let action: @MainActor () -> Void
+
+    func makeNSView(context: Context) -> MiddleClickMonitorView {
+        MiddleClickMonitorView(action: action)
+    }
+
+    func updateNSView(_ nsView: MiddleClickMonitorView, context: Context) {
+        nsView.action = action
+        nsView.syncMonitor()
+    }
+
+    static func dismantleNSView(_ nsView: MiddleClickMonitorView, coordinator: ()) {
+        nsView.removeMonitor()
+    }
+}
+
+private final class MiddleClickMonitorView: NSView {
+    var action: @MainActor () -> Void
+    private var pressedInside = false
+    nonisolated(unsafe) private var monitor: Any?
+
+    init(action: @escaping @MainActor () -> Void) {
+        self.action = action
+        super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            removeMonitor()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncMonitor()
+    }
+
+    func syncMonitor() {
+        if window != nil {
+            installMonitor()
+        } else {
+            removeMonitor()
+        }
+    }
+
+    private func installMonitor() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .otherMouseUp]) { [weak self] event in
+            guard let self, event.buttonNumber == 2 else { return event }
+            let isDown: Bool
+            switch event.type {
+            case .otherMouseDown:
+                isDown = true
+            case .otherMouseUp:
+                isDown = false
+            default:
+                return event
+            }
+            let locationInWindow = event.locationInWindow
+            let windowNumber = event.windowNumber
+            let consume = MainActor.assumeIsolated {
+                self.handleMiddleMouse(
+                    isDown: isDown,
+                    locationInWindow: locationInWindow,
+                    windowNumber: windowNumber
+                )
+            }
+            return consume ? nil : event
+        }
+    }
+
+    nonisolated func removeMonitor() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+
+    deinit {
+        removeMonitor()
+    }
+
+    private func handleMiddleMouse(
+        isDown: Bool,
+        locationInWindow: NSPoint,
+        windowNumber: Int
+    ) -> Bool {
+        guard let win = self.window,
+              win.windowNumber == windowNumber,
+              !self.isHiddenOrHasHiddenAncestor
+        else {
+            return false
+        }
+
+        let localPoint = self.convert(locationInWindow, from: nil)
+        let inside = self.visibleRect.contains(localPoint)
+
+        if isDown {
+            guard inside else { return false }
+            pressedInside = true
+            return true
+        } else {
+            guard pressedInside else { return false }
+            pressedInside = false
+            guard inside else { return false }
+            let callback = action
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    callback()
+                }
+            }
+            return true
         }
     }
 }
@@ -268,8 +642,8 @@ enum AquaAccent {
     static var activeTabGradient: LinearGradient {
         LinearGradient(
             colors: [
-                Color(nsColor: NSColor(srgbRed: 0.30, green: 0.61, blue: 0.99, alpha: 1.0)),
-                Color(nsColor: NSColor(srgbRed: 0.11, green: 0.44, blue: 0.92, alpha: 1.0)),
+                Color(nsColor: NSColor(srgbRed: 0.30, green: 0.62, blue: 1.00, alpha: 0.92)),
+                Color(nsColor: NSColor(srgbRed: 0.12, green: 0.46, blue: 0.94, alpha: 0.92)),
             ],
             startPoint: .top,
             endPoint: .bottom
@@ -370,75 +744,102 @@ struct AquaConnectionOrb: View {
     }
 }
 
-/// Interactive 1pt hairline split divider with a 7pt horizontal drag target.
+/// Interactive 8pt floating split gutter with a hover capsule grabber.
 struct AquaSplitDivider: View {
     let onDragChanged: (CGFloat) -> Void
     let onDragEnded: () -> Void
 
     @LocalState private var isHovering: Bool = false
+    @LocalState private var isDragging: Bool = false
 
     var body: some View {
-        Rectangle()
-            .fill(Color(nsColor: .separatorColor))
-            .frame(width: 1)
-            .overlay {
-                Color.clear
-                    .frame(width: 7)
-                    .contentShape(Rectangle())
-                    .onHover { inside in
-                        if inside && !isHovering {
-                            isHovering = true
-                            NSCursor.resizeLeftRight.push()
-                        } else if !inside && isHovering {
-                            isHovering = false
-                            NSCursor.pop()
-                        }
-                    }
-                    .gesture(
-                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                            .onChanged { value in
-                                onDragChanged(value.translation.width)
-                            }
-                            .onEnded { _ in
-                                onDragEnded()
-                            }
-                    )
+        ZStack {
+            Capsule()
+                .fill(Color.primary.opacity(isHovering || isDragging ? 0.28 : 0.0))
+                .frame(width: 3, height: 38)
+                .animation(.easeOut(duration: 0.14), value: isHovering || isDragging)
+        }
+        .frame(width: 8)
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            if inside && !isHovering {
+                isHovering = true
+                NSCursor.resizeLeftRight.push()
+            } else if !inside && isHovering {
+                isHovering = false
+                NSCursor.pop()
             }
-            .onDisappear {
-                if isHovering {
-                    isHovering = false
-                    NSCursor.pop()
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    isDragging = true
+                    onDragChanged(value.translation.width)
                 }
+                .onEnded { _ in
+                    isDragging = false
+                    onDragEnded()
+                }
+        )
+        .onDisappear {
+            if isHovering {
+                isHovering = false
+                NSCursor.pop()
             }
+        }
     }
 }
 
-/// Crisp Aqua-inspired rounded bevel button style for compact utility grids.
+/// Vibrational translucent button style for compact controls inside Liquid Glass panels.
 struct AquaBevelButtonStyle: ButtonStyle {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.isEnabled) private var isEnabled
-
     func makeBody(configuration: Configuration) -> some View {
-        let top = colorScheme == .dark
-            ? Color.white.opacity(configuration.isPressed ? 0.08 : 0.14)
-            : Color.white.opacity(configuration.isPressed ? 0.72 : 0.96)
-        let bottom = colorScheme == .dark
-            ? Color.white.opacity(configuration.isPressed ? 0.04 : 0.08)
-            : Color.black.opacity(configuration.isPressed ? 0.10 : 0.05)
+        BevelButtonBody(configuration: configuration)
+    }
 
-        configuration.label
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3.5)
-            .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom))
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .stroke(Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.18), lineWidth: 0.75)
-            }
-            .foregroundStyle(isEnabled ? Color.primary : Color.secondary.opacity(0.6))
-            .opacity(isEnabled ? 1.0 : 0.65)
+    private struct BevelButtonBody: View {
+        let configuration: Configuration
+        @Environment(\.colorScheme) private var colorScheme
+        @Environment(\.isEnabled) private var isEnabled
+        @LocalState private var isHovered: Bool = false
+
+        var body: some View {
+            let fillOpacity: Double = {
+                if configuration.isPressed {
+                    return colorScheme == .dark ? 0.20 : 0.14
+                }
+                if isHovered {
+                    return colorScheme == .dark ? 0.14 : 0.095
+                }
+                return colorScheme == .dark ? 0.09 : 0.055
+            }()
+            let strokeTop = Color.white.opacity(colorScheme == .dark ? 0.20 : 0.50)
+            let strokeBottom = Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.12)
+
+            configuration.label
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.primary.opacity(fillOpacity))
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(
+                            LinearGradient(
+                                colors: [strokeTop, strokeBottom],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.75
+                        )
+                }
+                .foregroundStyle(isEnabled ? Color.primary : Color.secondary.opacity(0.6))
+                .opacity(isEnabled ? 1.0 : 0.55)
+                .onHover { inside in
+                    isHovered = inside
+                }
+        }
     }
 }
 

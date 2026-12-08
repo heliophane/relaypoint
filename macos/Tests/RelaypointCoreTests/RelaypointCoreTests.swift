@@ -406,6 +406,7 @@ struct RelaypointCoreTests {
         #expect(decodedLegacy.channelSwitcherStyle == .tabs)
         #expect(decodedLegacy.tabBarPosition == .top)
         #expect(decodedLegacy.colorPalette == .xchatAqua)
+        #expect(decodedLegacy.glassStyle == .liquidGlass)
         #expect(decodedLegacy.showLagMeters == true)
         #expect(decodedLegacy.eventAlerts.count == AlertEventKind.allCases.count)
 
@@ -422,6 +423,7 @@ struct RelaypointCoreTests {
             store.preferences.channelSwitcherStyle = .tabsAndSidebar
             store.preferences.tabBarPosition = .bottom
             store.preferences.colorPalette = .modernAzure
+            store.preferences.glassStyle = .translucent
             store.preferences.fontStyle = .sfMono
             store.preferences.fontSize = 14.0
             store.preferences.nickCompletionSuffix = ", "
@@ -443,6 +445,7 @@ struct RelaypointCoreTests {
         #expect(reopened.preferences.channelSwitcherStyle == .tabsAndSidebar)
         #expect(reopened.preferences.tabBarPosition == .bottom)
         #expect(reopened.preferences.colorPalette == .modernAzure)
+        #expect(reopened.preferences.glassStyle == .translucent)
         #expect(reopened.preferences.fontStyle == .sfMono)
         #expect(reopened.preferences.fontSize == 14.0)
         #expect(reopened.preferences.nickCompletionSuffix == ", ")
@@ -515,5 +518,118 @@ struct RelaypointCoreTests {
         #expect(store.unreadMarkerMessageId(for: "loopback-lab", bufferName: "#relaypoint") == marker)
         store.sendUserInput("ack")
         #expect(store.unreadMarkerMessageId(for: "loopback-lab", bufferName: "#relaypoint") == nil)
+    }
+
+    @Test
+    @MainActor
+    func closingChannelAndDmTabsRemovesBuffersAndPreservesStatus() throws {
+        let store = try RelaypointStore(dbPath: ":memory:", defaultNick: "closetest")
+
+        func waitUntil(timeout: TimeInterval, _ predicate: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                store.drainPendingEvents()
+                if predicate() { return true }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            return false
+        }
+
+        let ready = waitUntil(timeout: 5.0) {
+            store.openTabs.contains(where: { $0.bufferName == "#relaypoint" && $0.joined })
+        }
+        #expect(ready)
+
+        // 1. Select #relaypoint and close it
+        store.selectBuffer(serverId: "loopback-lab", bufferName: "#relaypoint")
+        store.closeTab(serverId: "loopback-lab", bufferName: "#relaypoint")
+
+        // Immediately gone from openTabs and selection moved off #relaypoint
+        #expect(!store.openTabs.contains(where: { $0.serverId == "loopback-lab" && $0.bufferName.caseInsensitiveCompare("#relaypoint") == .orderedSame }))
+        #expect(store.selectedBuffer?.name.caseInsensitiveCompare("#relaypoint") != .orderedSame)
+
+        // Pump events so the loopback PART wire exchange finishes; #relaypoint must stay closed
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        store.drainPendingEvents()
+        #expect(!store.openTabs.contains(where: { $0.serverId == "loopback-lab" && $0.bufferName.caseInsensitiveCompare("#relaypoint") == .orderedSame }))
+
+        // 2. Open DM and close it
+        store.openDirectMessage(serverId: "loopback-lab", nick: "alice")
+        let dmOpened = waitUntil(timeout: 2.0) {
+            store.openTabs.contains(where: { $0.serverId == "loopback-lab" && $0.bufferName.caseInsensitiveCompare("alice") == .orderedSame })
+        }
+        #expect(dmOpened)
+
+        store.closeTab(serverId: "loopback-lab", bufferName: "alice")
+        #expect(!store.openTabs.contains(where: { $0.serverId == "loopback-lab" && $0.bufferName.caseInsensitiveCompare("alice") == .orderedSame }))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        store.drainPendingEvents()
+        #expect(!store.openTabs.contains(where: { $0.serverId == "loopback-lab" && $0.bufferName.caseInsensitiveCompare("alice") == .orderedSame }))
+
+        // 3. *status cannot be closed
+        store.closeTab(serverId: "loopback-lab", bufferName: "*status")
+        #expect(store.openTabs.contains(where: { $0.serverId == "loopback-lab" && $0.kind == .serverConsole }))
+    }
+
+    @Test
+    @MainActor
+    func addAndConnectDoesNotDoubleConnectOrDropAndDisconnectClearsJoinedState() throws {
+        let store = try RelaypointStore(dbPath: ":memory:", defaultNick: "conntest", disableOsVault: true)
+
+        func waitUntil(timeout: TimeInterval, _ predicate: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                store.drainPendingEvents()
+                if predicate() { return true }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            return false
+        }
+
+        let newMock = ServerConfig(
+            id: "add-connect-lab",
+            name: "Add & Connect Lab",
+            host: "loopback.relaypoint.local",
+            port: 6697,
+            useTls: false,
+            verifyTls: false,
+            nick: "conntest",
+            authMethod: .none,
+            autoConnect: true,
+            autoJoin: ["#relaypoint"],
+            isMock: true
+        )
+        store.addOrUpdateServer(newMock, isNew: true, connectNow: true)
+
+        let connected = waitUntil(timeout: 5.0) {
+            guard let srv = store.servers.first(where: { $0.config.id == "add-connect-lab" }) else { return false }
+            return srv.phase == .connected
+                && srv.buffers.contains(where: { $0.name == "#relaypoint" && $0.joined && !$0.members.isEmpty })
+        }
+        #expect(connected)
+
+        // Rapidly calling connectServer twice must reconnect cleanly and stay connected
+        store.connectServer("add-connect-lab")
+        store.connectServer("add-connect-lab")
+        let reconnected = waitUntil(timeout: 5.0) {
+            guard let srv = store.servers.first(where: { $0.config.id == "add-connect-lab" }) else { return false }
+            return srv.phase == .connected
+                && srv.buffers.contains(where: { $0.name == "#relaypoint" && $0.joined })
+        }
+        #expect(reconnected)
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+        store.drainPendingEvents()
+        #expect(store.servers.first(where: { $0.config.id == "add-connect-lab" })?.phase == .connected)
+
+        // Disconnecting clears phase to .disconnected and marks channels unjoined with empty members
+        store.disconnectServer("add-connect-lab")
+        let disconnected = waitUntil(timeout: 2.0) {
+            guard let srv = store.servers.first(where: { $0.config.id == "add-connect-lab" }),
+                  let chan = srv.buffers.first(where: { $0.name == "#relaypoint" })
+            else { return false }
+            return srv.phase == .disconnected && !chan.joined && chan.members.isEmpty
+        }
+        #expect(disconnected)
     }
 }

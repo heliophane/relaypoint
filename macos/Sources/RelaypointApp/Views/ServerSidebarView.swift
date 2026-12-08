@@ -11,6 +11,7 @@ struct ServerSidebarView: View {
     @Environment(\.colorScheme) private var colorScheme
     @LocalState private var expandedServers: Set<String> = []
     @LocalState private var hoveredServerId: String? = nil
+    @LocalState private var hoveredBufferId: String? = nil
     @LocalState private var joinPromptServerId: String? = nil
     @LocalState private var joinChannelInput: String = "#"
 
@@ -52,11 +53,15 @@ struct ServerSidebarView: View {
             .scrollContentBackground(.hidden)
             .liquidSoftScrollEdges([.top, .bottom])
 
-            Divider().opacity(0.4)
+            Rectangle()
+                .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                .frame(height: 0.75)
 
             if store.sessionMode == .remote {
                 remoteStatusBar
-                Divider().opacity(0.35)
+                Rectangle()
+                    .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                    .frame(height: 0.75)
             }
 
             HStack(spacing: 8) {
@@ -188,7 +193,11 @@ struct ServerSidebarView: View {
                                 .font(.caption)
                         }
                         .buttonStyle(.borderless)
-                        .help(server.phase == .disconnected || server.phase == .error ? "Connect" : "Disconnect")
+                        .help(
+                            server.phase == .disconnected || server.phase == .error
+                                ? "Connect"
+                                : (server.phase == .reconnecting ? "Cancel Reconnect" : "Disconnect")
+                        )
                     }
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: true, vertical: false)
@@ -208,6 +217,12 @@ struct ServerSidebarView: View {
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
+            .background {
+                if isHovered {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.045))
+                }
+            }
             .contentShape(Rectangle())
             .onHover { inside in
                 hoveredServerId = inside ? server.config.id : (hoveredServerId == server.config.id ? nil : hoveredServerId)
@@ -219,13 +234,19 @@ struct ServerSidebarView: View {
                 store.selectBuffer(serverId: server.config.id, bufferName: targetBuf)
             }
             .contextMenu {
-                if server.phase == .connected || server.phase == .connecting || server.phase == .registering {
+                switch server.phase {
+                case .connected:
                     Button("Disconnect") { store.disconnectServer(server.config.id) }
                     Button("Join Channel…") {
                         joinChannelInput = "#"
                         joinPromptServerId = server.config.id
                     }
-                } else {
+                case .connecting, .registering:
+                    Button("Cancel Connection") { store.disconnectServer(server.config.id) }
+                case .reconnecting:
+                    Button("Reconnect Now") { store.connectServer(server.config.id) }
+                    Button("Cancel Reconnect") { store.disconnectServer(server.config.id) }
+                case .disconnected, .error:
                     Button("Connect") { store.connectServer(server.config.id) }
                 }
                 Button("Open Protocol Inspector") {
@@ -252,6 +273,7 @@ struct ServerSidebarView: View {
     private func bufferRow(serverId: String, buffer: BufferSnapshot) -> some View {
         let isSelected = store.selectedServer?.config.id == serverId
             && store.selectedBuffer?.name.caseInsensitiveCompare(buffer.name) == .orderedSame
+        let isHovered = hoveredBufferId == buffer.id
 
         let textColor: Color = {
             if isSelected { return .white }
@@ -295,21 +317,36 @@ struct ServerSidebarView: View {
         }
         .padding(.leading, 20)
         .padding(.trailing, 8)
-        .padding(.vertical, 4)
+        .padding(.vertical, 4.5)
         .background {
             if isSelected {
-                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(AquaAccent.activeTabGradient)
+            } else if isHovered {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.055))
+            }
+        }
+        .overlay {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(Color.white.opacity(colorScheme == .dark ? 0.22 : 0.34), lineWidth: 0.75)
             }
         }
         .contentShape(Rectangle())
+        .onHover { inside in
+            hoveredBufferId = inside ? buffer.id : (hoveredBufferId == buffer.id ? nil : hoveredBufferId)
+        }
         .onTapGesture {
             store.selectBuffer(serverId: serverId, bufferName: buffer.name)
+        }
+        .onMiddleClick(enabled: buffer.kind != .serverConsole) {
+            store.closeTab(serverId: serverId, bufferName: buffer.name)
         }
         .contextMenu {
             if buffer.kind != .serverConsole {
                 Button(buffer.kind == .channel ? "Part Channel" : "Close DM") {
-                    store.partBuffer(serverId: serverId, bufferName: buffer.name)
+                    store.closeTab(serverId: serverId, bufferName: buffer.name)
                 }
             }
             Button("Mark Read") {

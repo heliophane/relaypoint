@@ -14,6 +14,7 @@ struct QuickSwitcherItem: Identifiable, Hashable {
 struct QuickSwitcherView: View {
     @Bindable var store: RelaypointStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @LocalState private var query: String = ""
     @LocalState private var selectedIndex: Int = 0
     @FocusState private var queryFocused: Bool
@@ -51,7 +52,9 @@ struct QuickSwitcherView: View {
             }
             .padding(14)
 
-            Divider().opacity(0.45)
+            Rectangle()
+                .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                .frame(height: 0.75)
 
             List(Array(items.enumerated()), id: \.element.id) { idx, item in
                 HStack(spacing: 8) {
@@ -91,8 +94,11 @@ struct QuickSwitcherView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .liquidSoftScrollEdges([.top, .bottom])
 
-            Divider().opacity(0.35)
+            Rectangle()
+                .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                .frame(height: 0.75)
 
             HStack {
                 Text("↑↓ Navigate   ·   ↵ Open   ·   Esc Close")
