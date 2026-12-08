@@ -1,7 +1,6 @@
 # Rust
 /target/
 **/target/
-Cargo.lock
 
 # macOS SwiftPM & bundles
 macos/.build/
