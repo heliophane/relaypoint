@@ -60,35 +60,182 @@ public enum DevToolsTab: String, CaseIterable, Identifiable, Sendable {
 
 public enum TranscriptFontStyle: String, CaseIterable, Identifiable, Codable, Sendable {
     case monospace
+    case sfMono
     case system
 
     public var id: String { rawValue }
 
     public var label: String {
         switch self {
-        case .monospace: return "Monospace (Classic HexChat / XChat)"
+        case .monospace: return "Menlo (Classic XChat Aqua)"
+        case .sfMono: return "SF Mono"
         case .system: return "System Proportional (SF Pro)"
         }
     }
 }
 
+public enum ChannelSwitcherStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case tabs
+    case sidebar
+    case tabsAndSidebar
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .tabs: return "Tabs (XChat Aqua)"
+        case .sidebar: return "Sidebar Tree"
+        case .tabsAndSidebar: return "Tabs + Sidebar"
+        }
+    }
+}
+
+public enum TabBarPosition: String, CaseIterable, Identifiable, Codable, Sendable {
+    case top
+    case bottom
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .top: return "Top"
+        case .bottom: return "Bottom"
+        }
+    }
+}
+
+public enum AquaColorPalette: String, CaseIterable, Identifiable, Codable, Sendable {
+    case xchatAqua
+    case modernAzure
+    case hexchatWarm
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .xchatAqua: return "XChat Aqua Classic"
+        case .modernAzure: return "Modern Azure"
+        case .hexchatWarm: return "HexChat Warm"
+        }
+    }
+}
+
+public enum PreferencesPane: String, CaseIterable, Identifiable, Sendable {
+    case textBox
+    case inputBox
+    case userList
+    case channelSwitch
+    case colors
+    case chatGeneral
+    case eventsSounds
+    case logging
+    case servers
+    case remoteDaemon
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .textBox: return "Text box"
+        case .inputBox: return "Input box"
+        case .userList: return "User list"
+        case .channelSwitch: return "Channel switch"
+        case .colors: return "Colors"
+        case .chatGeneral: return "General"
+        case .eventsSounds: return "Events/Sounds"
+        case .logging: return "Logging"
+        case .servers: return "Servers"
+        case .remoteDaemon: return "Remote Daemon"
+        }
+    }
+}
+
+public struct TabDescriptor: Identifiable, Hashable, Sendable {
+    public var id: String { "\(serverId)::\(bufferName)" }
+    public let serverId: String
+    public let serverName: String
+    public let serverPhase: ConnectionPhase
+    public let bufferName: String
+    public let displayTitle: String
+    public let kind: BufferKind
+    public let unreadCount: UInt32
+    public let mentionCount: UInt32
+    public let joined: Bool
+    public let isSelected: Bool
+    public let isFirstInServerGroup: Bool
+}
+
 public struct UserPreferences: Codable, Sendable, Equatable {
     public var theme: ThemePreference = .system
     public var compactTypography: Bool = false
-    public var timestampStyle: TimestampFormatStyle = .seconds24h
+    public var timestampStyle: TimestampFormatStyle = .short24h
     public var showJoinPartQuit: Bool = true
     public var enableNotifications: Bool = true
     public var fontStyle: TranscriptFontStyle = .monospace
     public var highlightKeywords: [String] = []
 
+    // Modern XChat Aqua / Azure UI preferences
+    public var channelSwitcherStyle: ChannelSwitcherStyle = .tabs
+    public var tabBarPosition: TabBarPosition = .top
+    public var showTabCloseButtons: Bool = true
+    public var showTabUnreadCounts: Bool = true
+    public var showModeBar: Bool = true
+    public var colorPalette: AquaColorPalette = .xchatAqua
+    public var fontSize: Double = 12.0
+    public var showTimestamps: Bool = true
+    public var coloredNicks: Bool = true
+    public var indentNicks: Bool = true
+    public var showSeparatorLine: Bool = true
+    public var showUnreadMarker: Bool = true
+    public var nickColumnWidth: Double = 192.0
+    public var inputUsesTranscriptFont: Bool = true
+    public var showInputHistoryMenu: Bool = true
+    public var showInputNickButton: Bool = true
+    public var nickCompletionSuffix: String = ": "
+    public var showUserlistOrbs: Bool = true
+    public var showUserlistPrefixes: Bool = false
+    public var colorizeUserlistNicks: Bool = false
+    public var showUserlistButtons: Bool = true
+    public var showLagMeters: Bool = true
+    public var defaultQuitMessage: String = "Relaypoint IRC"
+    public var eventAlerts: [EventAlertRule] = EventAlertRule.defaultRules
+    public var alertsOnlyWhenInactive: Bool = true
+    public var bounceDockContinuously: Bool = false
+
     public init(
         theme: ThemePreference = .system,
         compactTypography: Bool = false,
-        timestampStyle: TimestampFormatStyle = .seconds24h,
+        timestampStyle: TimestampFormatStyle = .short24h,
         showJoinPartQuit: Bool = true,
         enableNotifications: Bool = true,
         fontStyle: TranscriptFontStyle = .monospace,
-        highlightKeywords: [String] = []
+        highlightKeywords: [String] = [],
+        channelSwitcherStyle: ChannelSwitcherStyle = .tabs,
+        tabBarPosition: TabBarPosition = .top,
+        showTabCloseButtons: Bool = true,
+        showTabUnreadCounts: Bool = true,
+        showModeBar: Bool = true,
+        colorPalette: AquaColorPalette = .xchatAqua,
+        fontSize: Double = 12.0,
+        showTimestamps: Bool = true,
+        coloredNicks: Bool = true,
+        indentNicks: Bool = true,
+        showSeparatorLine: Bool = true,
+        showUnreadMarker: Bool = true,
+        nickColumnWidth: Double = 192.0,
+        inputUsesTranscriptFont: Bool = true,
+        showInputHistoryMenu: Bool = true,
+        showInputNickButton: Bool = true,
+        nickCompletionSuffix: String = ": ",
+        showUserlistOrbs: Bool = true,
+        showUserlistPrefixes: Bool = false,
+        colorizeUserlistNicks: Bool = false,
+        showUserlistButtons: Bool = true,
+        showLagMeters: Bool = true,
+        defaultQuitMessage: String = "Relaypoint IRC",
+        eventAlerts: [EventAlertRule] = EventAlertRule.defaultRules,
+        alertsOnlyWhenInactive: Bool = true,
+        bounceDockContinuously: Bool = false
     ) {
         self.theme = theme
         self.compactTypography = compactTypography
@@ -97,22 +244,98 @@ public struct UserPreferences: Codable, Sendable, Equatable {
         self.enableNotifications = enableNotifications
         self.fontStyle = fontStyle
         self.highlightKeywords = highlightKeywords
+        self.channelSwitcherStyle = channelSwitcherStyle
+        self.tabBarPosition = tabBarPosition
+        self.showTabCloseButtons = showTabCloseButtons
+        self.showTabUnreadCounts = showTabUnreadCounts
+        self.showModeBar = showModeBar
+        self.colorPalette = colorPalette
+        self.fontSize = fontSize
+        self.showTimestamps = showTimestamps
+        self.coloredNicks = coloredNicks
+        self.indentNicks = indentNicks
+        self.showSeparatorLine = showSeparatorLine
+        self.showUnreadMarker = showUnreadMarker
+        self.nickColumnWidth = nickColumnWidth
+        self.inputUsesTranscriptFont = inputUsesTranscriptFont
+        self.showInputHistoryMenu = showInputHistoryMenu
+        self.showInputNickButton = showInputNickButton
+        self.nickCompletionSuffix = nickCompletionSuffix
+        self.showUserlistOrbs = showUserlistOrbs
+        self.showUserlistPrefixes = showUserlistPrefixes
+        self.colorizeUserlistNicks = colorizeUserlistNicks
+        self.showUserlistButtons = showUserlistButtons
+        self.showLagMeters = showLagMeters
+        self.defaultQuitMessage = defaultQuitMessage
+        self.eventAlerts = eventAlerts
+        self.alertsOnlyWhenInactive = alertsOnlyWhenInactive
+        self.bounceDockContinuously = bounceDockContinuously
     }
 
     private enum CodingKeys: String, CodingKey {
         case theme, compactTypography, timestampStyle, showJoinPartQuit
         case enableNotifications, fontStyle, highlightKeywords
+        case channelSwitcherStyle, tabBarPosition, showTabCloseButtons, showTabUnreadCounts
+        case showModeBar, colorPalette, fontSize, showTimestamps, coloredNicks
+        case indentNicks, showSeparatorLine, showUnreadMarker, nickColumnWidth
+        case inputUsesTranscriptFont, showInputHistoryMenu, showInputNickButton, nickCompletionSuffix
+        case showUserlistOrbs, showUserlistPrefixes, colorizeUserlistNicks, showUserlistButtons, showLagMeters
+        case defaultQuitMessage, eventAlerts, alertsOnlyWhenInactive, bounceDockContinuously
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.theme = try c.decodeIfPresent(ThemePreference.self, forKey: .theme) ?? .system
         self.compactTypography = try c.decodeIfPresent(Bool.self, forKey: .compactTypography) ?? false
-        self.timestampStyle = try c.decodeIfPresent(TimestampFormatStyle.self, forKey: .timestampStyle) ?? .seconds24h
+        self.timestampStyle = try c.decodeIfPresent(TimestampFormatStyle.self, forKey: .timestampStyle) ?? .short24h
         self.showJoinPartQuit = try c.decodeIfPresent(Bool.self, forKey: .showJoinPartQuit) ?? true
         self.enableNotifications = try c.decodeIfPresent(Bool.self, forKey: .enableNotifications) ?? true
         self.fontStyle = try c.decodeIfPresent(TranscriptFontStyle.self, forKey: .fontStyle) ?? .monospace
         self.highlightKeywords = try c.decodeIfPresent([String].self, forKey: .highlightKeywords) ?? []
+
+        self.channelSwitcherStyle = try c.decodeIfPresent(ChannelSwitcherStyle.self, forKey: .channelSwitcherStyle) ?? .tabs
+        self.tabBarPosition = try c.decodeIfPresent(TabBarPosition.self, forKey: .tabBarPosition) ?? .top
+        self.showTabCloseButtons = try c.decodeIfPresent(Bool.self, forKey: .showTabCloseButtons) ?? true
+        self.showTabUnreadCounts = try c.decodeIfPresent(Bool.self, forKey: .showTabUnreadCounts) ?? true
+        self.showModeBar = try c.decodeIfPresent(Bool.self, forKey: .showModeBar) ?? true
+        self.colorPalette = try c.decodeIfPresent(AquaColorPalette.self, forKey: .colorPalette) ?? .xchatAqua
+        self.fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 12.0
+        self.showTimestamps = try c.decodeIfPresent(Bool.self, forKey: .showTimestamps) ?? true
+        self.coloredNicks = try c.decodeIfPresent(Bool.self, forKey: .coloredNicks) ?? true
+        self.indentNicks = try c.decodeIfPresent(Bool.self, forKey: .indentNicks) ?? true
+        self.showSeparatorLine = try c.decodeIfPresent(Bool.self, forKey: .showSeparatorLine) ?? true
+        self.showUnreadMarker = try c.decodeIfPresent(Bool.self, forKey: .showUnreadMarker) ?? true
+        self.nickColumnWidth = try c.decodeIfPresent(Double.self, forKey: .nickColumnWidth) ?? 192.0
+        self.inputUsesTranscriptFont = try c.decodeIfPresent(Bool.self, forKey: .inputUsesTranscriptFont) ?? true
+        self.showInputHistoryMenu = try c.decodeIfPresent(Bool.self, forKey: .showInputHistoryMenu) ?? true
+        self.showInputNickButton = try c.decodeIfPresent(Bool.self, forKey: .showInputNickButton) ?? true
+        self.nickCompletionSuffix = try c.decodeIfPresent(String.self, forKey: .nickCompletionSuffix) ?? ": "
+        self.showUserlistOrbs = try c.decodeIfPresent(Bool.self, forKey: .showUserlistOrbs) ?? true
+        self.showUserlistPrefixes = try c.decodeIfPresent(Bool.self, forKey: .showUserlistPrefixes) ?? false
+        self.colorizeUserlistNicks = try c.decodeIfPresent(Bool.self, forKey: .colorizeUserlistNicks) ?? false
+        self.showUserlistButtons = try c.decodeIfPresent(Bool.self, forKey: .showUserlistButtons) ?? true
+        self.showLagMeters = try c.decodeIfPresent(Bool.self, forKey: .showLagMeters) ?? true
+        self.defaultQuitMessage = try c.decodeIfPresent(String.self, forKey: .defaultQuitMessage) ?? "Relaypoint IRC"
+        let decodedAlerts = try c.decodeIfPresent([EventAlertRule].self, forKey: .eventAlerts)
+        if let decodedAlerts, !decodedAlerts.isEmpty {
+            var merged = EventAlertRule.defaultRules
+            for rule in decodedAlerts {
+                if let idx = merged.firstIndex(where: { $0.kind == rule.kind }) {
+                    merged[idx] = rule
+                }
+            }
+            self.eventAlerts = merged
+        } else {
+            self.eventAlerts = EventAlertRule.defaultRules
+        }
+        self.alertsOnlyWhenInactive = try c.decodeIfPresent(Bool.self, forKey: .alertsOnlyWhenInactive) ?? true
+        self.bounceDockContinuously = try c.decodeIfPresent(Bool.self, forKey: .bounceDockContinuously) ?? false
+    }
+
+    public func alertRule(for kind: AlertEventKind) -> EventAlertRule {
+        eventAlerts.first(where: { $0.kind == kind })
+            ?? EventAlertRule.defaultRules.first(where: { $0.kind == kind })
+            ?? EventAlertRule(kind: kind)
     }
 }
 
@@ -152,6 +375,7 @@ public final class RelaypointStore {
     public var coreVersion: String
 
     public var preferences: UserPreferences = UserPreferences()
+    public var selectedPreferencesPane: PreferencesPane = .textBox
 
     private var client: RelaypointClient
     private var activeWakeHolder: StoreWakeHolder
@@ -165,6 +389,7 @@ public final class RelaypointStore {
     private let maxRawLogPerServer = 4000
     private var burstStartDate: Date?
     private var buffersWithLoadedHistory: Set<String> = []
+    private var lastReadMessageIdByBuffer: [String: String] = [:]
 
     public convenience init(dbPath: String? = nil, defaultNick: String? = nil, disableOsVault: Bool = false) throws {
         let ephemeralDefaults = UserDefaults(suiteName: "relaypoint.ephemeral.\(UUID().uuidString)") ?? .standard
@@ -267,10 +492,143 @@ public final class RelaypointStore {
         }
     }
 
+    public var isSidebarVisible: Bool {
+        preferences.channelSwitcherStyle != .tabs
+    }
+
+    public var isTabBarVisible: Bool {
+        preferences.channelSwitcherStyle != .sidebar
+    }
+
+    public var openTabs: [TabDescriptor] {
+        var result: [TabDescriptor] = []
+        let activeSrvId = selectedServer?.config.id
+        let activeBufName = selectedBuffer?.name
+
+        for srv in servers {
+            let serverTitle = srv.inspector.networkName?.isEmpty == false
+                ? (srv.inspector.networkName ?? srv.config.name)
+                : srv.config.name
+
+            if srv.buffers.isEmpty {
+                let isSel = activeSrvId == srv.config.id && activeBufName?.caseInsensitiveCompare("*status") == .orderedSame
+                result.append(TabDescriptor(
+                    serverId: srv.config.id,
+                    serverName: srv.config.name,
+                    serverPhase: srv.phase,
+                    bufferName: "*status",
+                    displayTitle: serverTitle,
+                    kind: .serverConsole,
+                    unreadCount: 0,
+                    mentionCount: 0,
+                    joined: true,
+                    isSelected: isSel,
+                    isFirstInServerGroup: true
+                ))
+                continue
+            }
+
+            for (idx, buf) in srv.buffers.enumerated() {
+                let isSel = activeSrvId == srv.config.id
+                    && activeBufName?.caseInsensitiveCompare(buf.name) == .orderedSame
+                let title = buf.kind == .serverConsole ? serverTitle : buf.name
+                result.append(TabDescriptor(
+                    serverId: srv.config.id,
+                    serverName: srv.config.name,
+                    serverPhase: srv.phase,
+                    bufferName: buf.name,
+                    displayTitle: title,
+                    kind: buf.kind,
+                    unreadCount: buf.unreadCount,
+                    mentionCount: buf.mentionCount,
+                    joined: buf.joined,
+                    isSelected: isSel,
+                    isFirstInServerGroup: idx == 0
+                ))
+            }
+        }
+        return result
+    }
+
+    public func toggleSidebar() {
+        switch preferences.channelSwitcherStyle {
+        case .tabs:
+            preferences.channelSwitcherStyle = .tabsAndSidebar
+        case .tabsAndSidebar, .sidebar:
+            preferences.channelSwitcherStyle = .tabs
+        }
+        savePreferences()
+    }
+
+    public func selectTab(at index: Int) {
+        let tabs = openTabs
+        guard tabs.indices.contains(index) else { return }
+        let tab = tabs[index]
+        selectBuffer(serverId: tab.serverId, bufferName: tab.bufferName)
+    }
+
+    public func selectAdjacentTab(delta: Int) {
+        let tabs = openTabs
+        guard !tabs.isEmpty else { return }
+        let currentIdx = tabs.firstIndex(where: \.isSelected) ?? 0
+        let count = tabs.count
+        let nextIdx = ((currentIdx + delta) % count + count) % count
+        let tab = tabs[nextIdx]
+        selectBuffer(serverId: tab.serverId, bufferName: tab.bufferName)
+    }
+
+    public func closeTab(serverId: String, bufferName: String) {
+        guard let srv = servers.first(where: { $0.config.id == serverId }),
+              let buf = srv.buffers.first(where: { $0.name.caseInsensitiveCompare(bufferName) == .orderedSame }),
+              buf.kind != .serverConsole
+        else { return }
+
+        let tabs = openTabs
+        let closingWasSelected = selectedServer?.config.id == serverId
+            && selectedBuffer?.name.caseInsensitiveCompare(bufferName) == .orderedSame
+        if closingWasSelected,
+           let idx = tabs.firstIndex(where: { $0.serverId == serverId && $0.bufferName.caseInsensitiveCompare(bufferName) == .orderedSame }),
+           tabs.count > 1
+        {
+            let fallbackIdx = idx + 1 < tabs.count ? idx + 1 : idx - 1
+            let nextTab = tabs[fallbackIdx]
+            selectBuffer(serverId: nextTab.serverId, bufferName: nextTab.bufferName)
+        }
+        partBuffer(serverId: serverId, bufferName: bufferName)
+    }
+
+    public func unreadMarkerMessageId(for serverId: String, bufferName: String) -> String? {
+        let key = bufferMapKey(serverId: serverId, bufferName: bufferName)
+        guard let markerId = lastReadMessageIdByBuffer[key],
+              let srv = servers.first(where: { $0.config.id == serverId }),
+              let buf = srv.buffers.first(where: { $0.name.caseInsensitiveCompare(bufferName) == .orderedSame }),
+              let idx = buf.messages.firstIndex(where: { $0.id == markerId }),
+              idx + 1 < buf.messages.count
+        else { return nil }
+        return markerId
+    }
+
+    private func bufferMapKey(serverId: String, bufferName: String) -> String {
+        "\(serverId)\0\(bufferName.lowercased())"
+    }
+
     public func selectBuffer(serverId: String, bufferName: String) {
+        if let prevSrvId = selectedServerId,
+           let prevBufName = selectedBufferName,
+           (prevSrvId != serverId || prevBufName.caseInsensitiveCompare(bufferName) != .orderedSame),
+           let prevSrv = servers.first(where: { $0.config.id == prevSrvId }),
+           let prevBuf = prevSrv.buffers.first(where: { $0.name.caseInsensitiveCompare(prevBufName) == .orderedSame }),
+           let lastMsg = prevBuf.messages.last
+        {
+            lastReadMessageIdByBuffer[bufferMapKey(serverId: prevSrvId, bufferName: prevBuf.name)] = lastMsg.id
+        }
+
         selectedServerId = serverId
         selectedBufferName = bufferName
         replyTargetMessage = nil
+        if unreadMarkerMessageId(for: serverId, bufferName: bufferName) == nil {
+            lastReadMessageIdByBuffer.removeValue(forKey: bufferMapKey(serverId: serverId, bufferName: bufferName))
+        }
         _ = client.dispatch(.markBufferRead(serverId: serverId, bufferName: bufferName))
         if let sIdx = servers.firstIndex(where: { $0.config.id == serverId }),
            let bIdx = servers[sIdx].buffers.firstIndex(where: { $0.name.caseInsensitiveCompare(bufferName) == .orderedSame })
@@ -278,12 +636,14 @@ public final class RelaypointStore {
             servers[sIdx].buffers[bIdx].unreadCount = 0
             servers[sIdx].buffers[bIdx].mentionCount = 0
         }
+        syncDockBadge()
     }
 
     public func sendUserInput(_ rawInput: String) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let srv = selectedServer else { return }
         let bufName = selectedBuffer?.name ?? "*status"
+        lastReadMessageIdByBuffer.removeValue(forKey: bufferMapKey(serverId: srv.config.id, bufferName: bufName))
 
         if commandHistory.last != trimmed {
             commandHistory.append(trimmed)
@@ -365,6 +725,7 @@ public final class RelaypointStore {
         if !res.ok {
             lastBannerError = res.error
         }
+        syncDockBadge()
     }
 
     public func setHighlightKeywords(_ keywords: [String]) {
@@ -384,7 +745,9 @@ public final class RelaypointStore {
     }
 
     public func disconnectServer(_ serverId: String) {
-        _ = client.dispatch(.disconnectServer(serverId: serverId, reason: "User disconnect"))
+        let quitMsg = preferences.defaultQuitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = quitMsg.isEmpty ? "User disconnect" : quitMsg
+        _ = client.dispatch(.disconnectServer(serverId: serverId, reason: reason))
     }
 
     public func joinChannel(serverId: String, channel: String, key: String? = nil) {
@@ -403,6 +766,67 @@ public final class RelaypointStore {
             bufferName: buf.name,
             input: "/mode \(buf.name) \(prefix)\(mode)"
         ))
+    }
+
+    public func requestBanList() {
+        guard let srv = selectedServer,
+              let buf = selectedBuffer,
+              buf.kind == .channel
+        else { return }
+        _ = client.dispatch(.sendUserInput(
+            serverId: srv.config.id,
+            bufferName: buf.name,
+            input: "/mode \(buf.name) +b"
+        ))
+    }
+
+    public func banMember(_ member: MemberInfo) {
+        guard let srv = selectedServer,
+              let buf = selectedBuffer,
+              buf.kind == .channel
+        else { return }
+        let mask = member.host.map { "*!*@\($0)" } ?? "\(member.nick)!*@*"
+        _ = client.dispatch(.sendUserInput(
+            serverId: srv.config.id,
+            bufferName: buf.name,
+            input: "/mode \(buf.name) +b \(mask)"
+        ))
+    }
+
+    public func setChannelLimit(_ limit: Int?) {
+        guard let srv = selectedServer,
+              let buf = selectedBuffer,
+              buf.kind == .channel
+        else { return }
+        let modeCmd = limit.map { "+l \($0)" } ?? "-l"
+        _ = client.dispatch(.sendUserInput(
+            serverId: srv.config.id,
+            bufferName: buf.name,
+            input: "/mode \(buf.name) \(modeCmd)"
+        ))
+    }
+
+    public func setChannelKey(_ key: String?) {
+        guard let srv = selectedServer,
+              let buf = selectedBuffer,
+              buf.kind == .channel
+        else { return }
+        let trimmed = key?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let modeCmd = trimmed.isEmpty ? "-k" : "+k \(trimmed)"
+        _ = client.dispatch(.sendUserInput(
+            serverId: srv.config.id,
+            bufferName: buf.name,
+            input: "/mode \(buf.name) \(modeCmd)"
+        ))
+    }
+
+    public func clearCurrentBuffer() {
+        sendUserInput("/clear")
+    }
+
+    public func setAway(_ message: String?) {
+        let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        sendUserInput(trimmed.isEmpty ? "/away" : "/away \(trimmed)")
     }
 
     public func setTopic(_ newTopic: String) {
@@ -713,11 +1137,28 @@ public final class RelaypointStore {
 
     private func applyEvent(_ event: EngineEvent, burstCounter: inout Int) {
         switch event {
-        case .serverPhaseChanged(let serverId, let phase, let currentNick, let isAway, _):
+        case .serverPhaseChanged(let serverId, let phase, let currentNick, let isAway, let error):
             if let idx = servers.firstIndex(where: { $0.config.id == serverId }) {
+                let prevPhase = servers[idx].phase
+                let serverName = servers[idx].config.name
                 servers[idx].phase = phase
                 servers[idx].currentNick = currentNick
                 servers[idx].isAway = isAway
+                if prevPhase == .connected && (phase == .error || phase == .reconnecting),
+                   preferences.enableNotifications
+                {
+                    let rule = preferences.alertRule(for: .disconnected)
+                    NotificationService.shared.handleEventAlert(
+                        rule: rule,
+                        onlyWhenInactive: preferences.alertsOnlyWhenInactive,
+                        bounceContinuously: preferences.bounceDockContinuously,
+                        serverName: serverName,
+                        bufferName: "*status",
+                        senderNick: serverName,
+                        preview: error ?? "Connection lost (\(phase.label))",
+                        isDirectMessage: false
+                    )
+                }
             }
             refreshInspector(serverId: serverId)
 
@@ -820,6 +1261,7 @@ public final class RelaypointStore {
                 servers[sIdx].buffers[bIdx].unreadCount = unreadCount
                 servers[sIdx].buffers[bIdx].mentionCount = mentionCount
             }
+            syncDockBadge()
 
         case .rawLine(let entry):
             guard !isRawLogPaused else { return }
@@ -835,7 +1277,11 @@ public final class RelaypointStore {
 
         case .notificationTriggered(_, let serverName, let bufferName, let senderNick, let preview, let isDM):
             if preferences.enableNotifications {
-                NotificationService.shared.postMentionNotification(
+                let rule = preferences.alertRule(for: isDM ? .privateMessage : .channelHighlight)
+                NotificationService.shared.handleEventAlert(
+                    rule: rule,
+                    onlyWhenInactive: preferences.alertsOnlyWhenInactive,
+                    bounceContinuously: preferences.bounceDockContinuously,
                     serverName: serverName,
                     bufferName: bufferName,
                     senderNick: senderNick,
@@ -872,12 +1318,32 @@ public final class RelaypointStore {
 
         case .sessionHydrated(let snapshot):
             buffersWithLoadedHistory.removeAll()
+            lastReadMessageIdByBuffer.removeAll()
             applySnapshot(snapshot, markSelectedRead: true)
             syncRawLogSubscriptionIfNeeded()
+            syncDockBadge()
 
         case .remoteStatusChanged(let status):
             remoteStatus = status
         }
+    }
+
+    private func syncDockBadge() {
+        guard preferences.enableNotifications else {
+            NotificationService.shared.updateDockBadge(count: 0)
+            return
+        }
+        let showChannelBadge = preferences.alertRule(for: .channelHighlight).showDockBadge
+        let showDmBadge = preferences.alertRule(for: .privateMessage).showDockBadge
+        let count = servers.reduce(UInt32(0)) { sum, srv in
+            sum + srv.buffers.reduce(UInt32(0)) { bufSum, buf in
+                if buf.kind == .directMessage {
+                    return bufSum + (showDmBadge ? max(buf.mentionCount, buf.unreadCount) : 0)
+                }
+                return bufSum + (showChannelBadge ? buf.mentionCount : 0)
+            }
+        }
+        NotificationService.shared.updateDockBadge(count: count)
     }
 
     private func sortBuffers(at serverIndex: Int) {

@@ -15,6 +15,8 @@ final class RelaypointAppDelegate: NSObject, NSApplicationDelegate {
 
 struct RelaypointApplication: App {
     @NSApplicationDelegateAdaptor(RelaypointAppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
+
     @LocalState private var store: RelaypointStore = {
         do {
             return try RelaypointStore(profileStore: SessionProfileStore.shared)
@@ -27,7 +29,6 @@ struct RelaypointApplication: App {
     @LocalState private var showHistorySearch = false
     @LocalState private var showAddServer = false
     @LocalState private var editingServer: ServerConfig? = nil
-    @LocalState private var showSettings = false
 
     var body: some Scene {
         WindowGroup("Relaypoint") {
@@ -36,14 +37,13 @@ struct RelaypointApplication: App {
                 showQuickSwitcher: $showQuickSwitcher,
                 showHistorySearch: $showHistorySearch,
                 showAddServer: $showAddServer,
-                editingServer: $editingServer,
-                showSettings: $showSettings
+                editingServer: $editingServer
             )
-            .frame(minWidth: 1000, minHeight: 640)
+            .frame(minWidth: 820, minHeight: 540)
             .preferredColorScheme(store.preferences.theme.colorScheme)
         }
         .windowToolbarStyle(.unified)
-        .defaultSize(width: 1360, height: 840)
+        .defaultSize(width: 1180, height: 760)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Add Server…") {
@@ -52,6 +52,14 @@ struct RelaypointApplication: App {
                 }
                 .keyboardShortcut("n", modifiers: .command)
             }
+
+            CommandGroup(replacing: .appSettings) {
+                Button("Preferences…") {
+                    openWindow(id: "preferences")
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+
             CommandMenu("Navigate") {
                 Button("Quick Switcher…") {
                     showQuickSwitcher = true
@@ -65,23 +73,44 @@ struct RelaypointApplication: App {
 
                 Divider()
 
+                Button("Previous Tab") {
+                    store.selectAdjacentTab(delta: -1)
+                }
+                .keyboardShortcut("[", modifiers: [.command, .shift])
+
+                Button("Next Tab") {
+                    store.selectAdjacentTab(delta: 1)
+                }
+                .keyboardShortcut("]", modifiers: [.command, .shift])
+
+                Button("Close Active Channel / DM Tab") {
+                    if let srv = store.selectedServer, let buf = store.selectedBuffer, buf.kind != .serverConsole {
+                        store.closeTab(serverId: srv.config.id, bufferName: buf.name)
+                    }
+                }
+                .keyboardShortcut("w", modifiers: [.command, .shift])
+                .disabled(store.selectedBuffer?.kind == .serverConsole)
+
+                Divider()
+
                 ForEach(1...9, id: \.self) { index in
-                    Button("Channel \(index)") {
-                        jumpToBuffer(at: index - 1)
+                    Button("Tab \(index)") {
+                        store.selectTab(at: index - 1)
                     }
                     .keyboardShortcut(KeyEquivalent(Character("\(index)")), modifiers: .command)
                 }
             }
-            CommandMenu("Developer") {
-                Button(store.isDevToolsVisible ? "Hide DevTools Inspector" : "Show DevTools Inspector") {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        store.isDevToolsVisible.toggle()
+
+            CommandMenu("View") {
+                Button(store.isSidebarVisible ? "Hide Network Sidebar" : "Show Network Sidebar") {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        store.toggleSidebar()
                     }
                 }
-                .keyboardShortcut("i", modifiers: [.command, .option])
+                .keyboardShortcut("s", modifiers: [.command, .option])
 
                 Button(store.isMemberListVisible ? "Hide User List" : "Show User List") {
-                    withAnimation(.snappy(duration: 0.2)) {
+                    withAnimation(.snappy(duration: 0.18)) {
                         store.isMemberListVisible.toggle()
                     }
                 }
@@ -89,6 +118,27 @@ struct RelaypointApplication: App {
 
                 Divider()
 
+                Button(store.preferences.tabBarPosition == .top ? "Move Tabs to Bottom" : "Move Tabs to Top") {
+                    store.preferences.tabBarPosition = store.preferences.tabBarPosition == .top ? .bottom : .top
+                    store.savePreferences()
+                }
+
+                Button(store.preferences.showModeBar ? "Hide Channel Mode Bar" : "Show Channel Mode Bar") {
+                    store.preferences.showModeBar.toggle()
+                    store.savePreferences()
+                }
+
+                Divider()
+
+                Button(store.isDevToolsVisible ? "Hide DevTools Inspector" : "Show DevTools Inspector") {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        store.isDevToolsVisible.toggle()
+                    }
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+            }
+
+            CommandMenu("Developer") {
                 Button("Raw IRC Console") {
                     withAnimation(.snappy(duration: 0.2)) {
                         store.isDevToolsVisible = true
@@ -108,17 +158,23 @@ struct RelaypointApplication: App {
                     }
                 }
             }
-            CommandGroup(replacing: .appSettings) {
-                Button("Settings…") {
-                    showSettings = true
-                }
-                .keyboardShortcut(",", modifiers: .command)
-            }
         }
-    }
 
-    private func jumpToBuffer(at index: Int) {
-        guard let srv = store.selectedServer, index < srv.buffers.count else { return }
-        store.selectBuffer(serverId: srv.config.id, bufferName: srv.buffers[index].name)
+        Window("Relaypoint: Preferences", id: "preferences") {
+            SettingsView(
+                store: store,
+                onAddServer: {
+                    editingServer = nil
+                    showAddServer = true
+                },
+                onEditServer: { cfg in
+                    editingServer = cfg
+                    showAddServer = true
+                }
+            )
+            .preferredColorScheme(store.preferences.theme.colorScheme)
+        }
+        .windowResizability(.contentSize)
+        .defaultSize(width: 740, height: 550)
     }
 }

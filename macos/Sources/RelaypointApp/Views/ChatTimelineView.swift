@@ -19,6 +19,11 @@ struct ChatTimelineView: View {
         let buffer = store.selectedBuffer
         let messages = visibleMessages(buffer?.messages ?? [])
         let bufferKey = buffer.map { "\($0.serverId)\0\($0.name)" } ?? ""
+        let unreadMarkerId = buffer.flatMap {
+            store.preferences.showUnreadMarker
+                ? store.unreadMarkerMessageId(for: $0.serverId, bufferName: $0.name)
+                : nil
+        }
 
         VStack(spacing: 0) {
             if store.sessionMode == .remote, let status = store.remoteStatus, status.state != .connected {
@@ -101,10 +106,8 @@ struct ChatTimelineView: View {
                 bufferKey: bufferKey,
                 messages: messages,
                 colorScheme: colorScheme,
-                compactTypography: store.preferences.compactTypography,
-                timestampStyle: store.preferences.timestampStyle,
-                showJoinPartQuit: store.preferences.showJoinPartQuit,
-                fontStyle: store.preferences.fontStyle,
+                prefs: store.preferences,
+                unreadMarkerMessageId: unreadMarkerId,
                 scrollToBottomTrigger: scrollToBottomTrigger,
                 isAtBottom: $isAtBottom,
                 onReply: { msg in
@@ -115,6 +118,10 @@ struct ChatTimelineView: View {
                 },
                 onRedact: { msg in
                     store.redactMessage(msg)
+                },
+                onCommitNickColumnWidth: { width in
+                    store.preferences.nickColumnWidth = Double(width)
+                    store.savePreferences()
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -150,15 +157,41 @@ struct ChatTimelineView: View {
     }
 }
 
-private struct TranscriptRenderStyle: Equatable {
+struct TranscriptRenderStyle: Equatable {
     let isDark: Bool
     let compactTypography: Bool
     let timestampStyle: TimestampFormatStyle
     let showJoinPartQuit: Bool
     let fontStyle: TranscriptFontStyle
+    let fontSize: Double
+    let colorPalette: AquaColorPalette
+    let showTimestamps: Bool
+    let coloredNicks: Bool
+    let indentNicks: Bool
+    let showSeparatorLine: Bool
+    let nickColumnWidth: Double
+
+    init(isDark: Bool, prefs: UserPreferences) {
+        self.isDark = isDark
+        self.compactTypography = prefs.compactTypography
+        self.timestampStyle = prefs.timestampStyle
+        self.showJoinPartQuit = prefs.showJoinPartQuit
+        self.fontStyle = prefs.fontStyle
+        self.fontSize = prefs.fontSize
+        self.colorPalette = prefs.colorPalette
+        self.showTimestamps = prefs.showTimestamps
+        self.coloredNicks = prefs.coloredNicks
+        self.indentNicks = prefs.indentNicks
+        self.showSeparatorLine = prefs.showSeparatorLine
+        self.nickColumnWidth = prefs.nickColumnWidth
+    }
 
     var gutterWidth: CGFloat {
-        compactTypography ? 184 : 204
+        let base = CGFloat(min(max(nickColumnWidth, 130), 280))
+        if !showTimestamps {
+            return max(95, base - 58)
+        }
+        return compactTypography ? max(130, base - 10) : base
     }
 }
 
@@ -186,16 +219,15 @@ private struct IrcTranscriptView: NSViewRepresentable {
     let bufferKey: String
     let messages: [ChatMessage]
     let colorScheme: ColorScheme
-    let compactTypography: Bool
-    let timestampStyle: TimestampFormatStyle
-    let showJoinPartQuit: Bool
-    let fontStyle: TranscriptFontStyle
+    let prefs: UserPreferences
+    let unreadMarkerMessageId: String?
     let scrollToBottomTrigger: Int
     @Binding var isAtBottom: Bool
 
     let onReply: (ChatMessage) -> Void
     let onReact: (ChatMessage, String) -> Void
     let onRedact: (ChatMessage) -> Void
+    let onCommitNickColumnWidth: (CGFloat) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -314,6 +346,12 @@ private struct IrcTranscriptView: NSViewRepresentable {
             messageLookup[id]
         }
 
+        func commitNickColumnWidth(_ gutterWidth: CGFloat) {
+            let stored = parent.prefs.showTimestamps ? gutterWidth : gutterWidth + 58
+            let clamped = min(max(stored, 130), 280)
+            parent.onCommitNickColumnWidth(clamped)
+        }
+
         func buildContextMenu(for msg: ChatMessage?, in textView: IrcTranscriptTextView) -> NSMenu? {
             contextTargetMessage = msg
             let menu = NSMenu()
@@ -415,7 +453,7 @@ private struct IrcTranscriptView: NSViewRepresentable {
 
         @objc private func copyFullLineAction() {
             guard let msg = contextTargetMessage else { return }
-            let time = TimestampFormatterCache.formatChat(msg.timestampMs, style: parent.timestampStyle)
+            let time = TimestampFormatterCache.formatChat(msg.timestampMs, style: parent.prefs.timestampStyle)
             let nick = TranscriptFormatter.plainNickLabel(for: msg)
             let line = "[\(time)] \(nick) \(msg.content)"
             NSPasteboard.general.clearContents()
@@ -456,16 +494,24 @@ private struct IrcTranscriptView: NSViewRepresentable {
         func update(from view: IrcTranscriptView, scrollView: NSScrollView, textView: IrcTranscriptTextView) {
             let style = TranscriptRenderStyle(
                 isDark: view.colorScheme == .dark,
-                compactTypography: view.compactTypography,
-                timestampStyle: view.timestampStyle,
-                showJoinPartQuit: view.showJoinPartQuit,
-                fontStyle: view.fontStyle
+                prefs: view.prefs
             )
 
-            let appearanceChanged = textView.isDarkTheme != style.isDark || textView.gutterWidth != style.gutterWidth
+            let dividerVisible = style.indentNicks && style.showSeparatorLine
+            let appearanceChanged = textView.isDarkTheme != style.isDark
+                || textView.gutterWidth != style.gutterWidth
+                || textView.showSeparatorLine != dividerVisible
+                || textView.colorPalette != style.colorPalette
+                || textView.unreadMarkerMessageId != view.unreadMarkerMessageId
             textView.isDarkTheme = style.isDark
-            textView.gutterWidth = style.gutterWidth
+            textView.colorPalette = style.colorPalette
+            textView.showSeparatorLine = dividerVisible
+            textView.unreadMarkerMessageId = view.unreadMarkerMessageId
+            if !textView.isDraggingSeparator {
+                textView.gutterWidth = style.gutterWidth
+            }
             if appearanceChanged {
+                textView.window?.invalidateCursorRects(for: textView)
                 textView.needsDisplay = true
             }
 
@@ -549,7 +595,7 @@ private struct IrcTranscriptView: NSViewRepresentable {
                     syncAtBottomState()
                 } else if bufferChanged || wasAtBottom || needsScrollToBottom {
                     if bufferChanged {
-                        textView.setSelectedRanges([], affinity: .downstream, stillSelecting: false)
+                        textView.setSelectedRange(NSRange(location: 0, length: 0))
                     } else {
                         restoreSelection(savedSelection, in: textView, maxLength: storage.length)
                     }
@@ -632,9 +678,53 @@ private struct IrcTranscriptView: NSViewRepresentable {
 }
 
 private final class IrcTranscriptTextView: NSTextView {
-    var gutterWidth: CGFloat = 204
+    var gutterWidth: CGFloat = 192
     var isDarkTheme: Bool = true
+    var colorPalette: AquaColorPalette = .xchatAqua
+    var showSeparatorLine: Bool = true
+    var unreadMarkerMessageId: String? = nil
+    private(set) var isDraggingSeparator: Bool = false
+
     weak var actionDelegate: IrcTranscriptView.Coordinator?
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard showSeparatorLine else { return }
+        let strip = NSRect(x: floor(gutterWidth) - 4, y: bounds.minY, width: 8, height: bounds.height)
+        addCursorRect(strip, cursor: .resizeLeftRight)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if showSeparatorLine {
+            let point = convert(event.locationInWindow, from: nil)
+            if abs(point.x - floor(gutterWidth)) <= 4.5 {
+                isDraggingSeparator = true
+                return
+            }
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if isDraggingSeparator {
+            let point = convert(event.locationInWindow, from: nil)
+            let maxAllowed = max(130, min(280, bounds.width - 140))
+            gutterWidth = min(max(point.x, 110), maxAllowed)
+            needsDisplay = true
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if isDraggingSeparator {
+            isDraggingSeparator = false
+            actionDelegate?.commitNickColumnWidth(gutterWidth)
+            window?.invalidateCursorRects(for: self)
+            return
+        }
+        super.mouseUp(with: event)
+    }
 
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
@@ -644,7 +734,7 @@ private final class IrcTranscriptTextView: NSTextView {
             let adjusted = rect.offsetBy(dx: -inset.width, dy: -inset.height)
             let glyphRange = layoutManager.glyphRange(forBoundingRect: adjusted, in: textContainer)
             let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
-            let highlightColor = IrcEventPalette.nsHighlightBackground(isDark: isDarkTheme)
+            let highlightColor = IrcEventPalette.nsHighlightBackground(isDark: isDarkTheme, palette: colorPalette)
 
             storage.enumerateAttribute(.relaypointHighlight, in: charRange, options: []) { value, attrRange, _ in
                 guard (value as? Bool) == true else { return }
@@ -661,10 +751,27 @@ private final class IrcTranscriptTextView: NSTextView {
                     fillRect.fill()
                 }
             }
+
+            if let markerId = unreadMarkerMessageId {
+                storage.enumerateAttribute(.relaypointMessageId, in: charRange, options: []) { value, attrRange, stop in
+                    guard let msgId = value as? String, msgId == markerId else { return }
+                    let attrGlyphs = layoutManager.glyphRange(forCharacterRange: attrRange, actualCharacterRange: nil)
+                    let bounding = layoutManager.boundingRect(forGlyphRange: attrGlyphs, in: textContainer)
+                    let markerY = floor(bounding.maxY + inset.height) + 0.5
+                    let lineRect = NSRect(x: 8, y: markerY, width: max(0, bounds.width - 16), height: 1.5)
+                    if lineRect.intersects(rect) {
+                        IrcEventPalette.nsUnreadMarkerColor(isDark: isDarkTheme).setFill()
+                        lineRect.fill()
+                    }
+                    stop.pointee = true
+                }
+            }
         }
 
-        IrcEventPalette.nsDividerColor(isDark: isDarkTheme).setFill()
-        NSRect(x: floor(gutterWidth), y: rect.minY, width: 1.0, height: rect.height).fill()
+        if showSeparatorLine {
+            IrcEventPalette.nsDividerColor(isDark: isDarkTheme).setFill()
+            NSRect(x: floor(gutterWidth), y: rect.minY, width: 1.0, height: rect.height).fill()
+        }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -701,7 +808,7 @@ private final class IrcTranscriptTextView: NSTextView {
 }
 
 @MainActor
-private enum TranscriptFormatter {
+enum TranscriptFormatter {
     private static let linkDetector: NSDataDetector? = try? NSDataDetector(
         types: NSTextCheckingResult.CheckingType.link.rawValue
     )
@@ -728,50 +835,70 @@ private enum TranscriptFormatter {
         }
     }
 
+    static func resolveFont(style: TranscriptFontStyle, size: CGFloat, bold: Bool) -> NSFont {
+        switch style {
+        case .monospace:
+            let name = bold ? "Menlo-Bold" : "Menlo-Regular"
+            return NSFont(name: name, size: size)
+                ?? NSFont.monospacedSystemFont(ofSize: size, weight: bold ? .bold : .regular)
+        case .sfMono:
+            return NSFont.monospacedSystemFont(ofSize: size, weight: bold ? .semibold : .regular)
+        case .system:
+            return NSFont.systemFont(ofSize: size + 0.5, weight: bold ? .semibold : .regular)
+        }
+    }
+
     static func format(message msg: ChatMessage, style: TranscriptRenderStyle) -> NSAttributedString {
         let gutterWidth = style.gutterWidth
         let compact = style.compactTypography
         let isDark = style.isDark
+        let palette = style.colorPalette
 
-        let gutterSize: CGFloat = compact ? 11.0 : 12.0
-        let bodySize: CGFloat = compact ? 11.5 : 12.5
+        let baseSize = CGFloat(min(max(style.fontSize, 10), 20))
+        let bodySize: CGFloat = compact ? max(10, baseSize - 0.5) : baseSize
+        let gutterSize: CGFloat = max(10, bodySize - 0.5)
 
-        let gutterFont = NSFont.monospacedSystemFont(ofSize: gutterSize, weight: .regular)
-        let gutterBoldFont = NSFont.monospacedSystemFont(ofSize: gutterSize, weight: .bold)
-        let gutterSemiboldFont = NSFont.monospacedSystemFont(ofSize: gutterSize, weight: .semibold)
+        let gutterFont = resolveFont(style: style.fontStyle == .system ? .sfMono : style.fontStyle, size: gutterSize, bold: false)
+        let gutterBoldFont = resolveFont(style: style.fontStyle == .system ? .sfMono : style.fontStyle, size: gutterSize, bold: true)
 
-        let bodyFont: NSFont
-        let bodyBoldFont: NSFont
-        switch style.fontStyle {
-        case .monospace:
-            bodyFont = NSFont.monospacedSystemFont(ofSize: bodySize, weight: .regular)
-            bodyBoldFont = NSFont.monospacedSystemFont(ofSize: bodySize, weight: .semibold)
-        case .system:
-            bodyFont = NSFont.systemFont(ofSize: bodySize + 0.5, weight: .regular)
-            bodyBoldFont = NSFont.systemFont(ofSize: bodySize + 0.5, weight: .semibold)
-        }
+        let bodyFont = resolveFont(style: style.fontStyle, size: bodySize, bold: false)
+        let bodyBoldFont = resolveFont(style: style.fontStyle, size: bodySize, bold: true)
         let bodyItalicFont = NSFontManager.shared.convert(bodyFont, toHaveTrait: .italicFontMask)
         let captionFont = NSFont.systemFont(ofSize: 10.5, weight: .regular)
         let captionSemiboldFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
 
         let mainPara = NSMutableParagraphStyle()
-        mainPara.firstLineHeadIndent = 10
-        mainPara.headIndent = gutterWidth + 12
-        mainPara.tailIndent = -14
-        mainPara.paragraphSpacing = compact ? 2 : 4
-        mainPara.lineSpacing = compact ? 1 : 2
-        mainPara.tabStops = [
-            NSTextTab(textAlignment: .right, location: gutterWidth - 10),
-            NSTextTab(textAlignment: .left, location: gutterWidth + 12),
-        ]
+        if style.indentNicks {
+            mainPara.firstLineHeadIndent = 10
+            mainPara.headIndent = gutterWidth + 12
+            mainPara.tailIndent = -14
+            mainPara.paragraphSpacing = compact ? 1.5 : 3.5
+            mainPara.lineSpacing = compact ? 1 : 2
+            mainPara.tabStops = style.showTimestamps
+                ? [
+                    NSTextTab(textAlignment: .right, location: gutterWidth - 10),
+                    NSTextTab(textAlignment: .left, location: gutterWidth + 12),
+                ]
+                : [
+                    NSTextTab(textAlignment: .right, location: gutterWidth - 10),
+                    NSTextTab(textAlignment: .left, location: gutterWidth + 12),
+                ]
+        } else {
+            mainPara.firstLineHeadIndent = 10
+            mainPara.headIndent = 26
+            mainPara.tailIndent = -14
+            mainPara.paragraphSpacing = compact ? 1.5 : 3.5
+            mainPara.lineSpacing = compact ? 1 : 2
+        }
 
         let result = NSMutableAttributedString()
 
         // Optional reply preview sub-line
         if let replyNick = msg.replyPreviewNick ?? msg.replyToMsgid {
             let replyPara = NSMutableParagraphStyle()
-            replyPara.firstLineHeadIndent = gutterWidth + 12
-            replyPara.headIndent = gutterWidth + 12
+            let leftPad = style.indentNicks ? (gutterWidth + 12) : 26
+            replyPara.firstLineHeadIndent = leftPad
+            replyPara.headIndent = leftPad
             replyPara.tailIndent = -14
             replyPara.paragraphSpacing = 1
 
@@ -808,55 +935,79 @@ private enum TranscriptFormatter {
             result.append(NSAttributedString(string: "\n"))
         }
 
-        // Main paragraph: [Timestamp]\t<GutterNick>\t<Body>
         let formattedTime = TimestampFormatterCache.formatChat(msg.timestampMs, style: style.timestampStyle)
         let tsString = "[\(formattedTime)]"
-        let tsWidth = (tsString as NSString).size(withAttributes: [.font: gutterFont]).width
-        let maxNickWidth = max(44, gutterWidth - 28 - tsWidth)
+        let tsWidth = style.showTimestamps
+            ? (tsString as NSString).size(withAttributes: [.font: gutterFont]).width
+            : 0
+        let maxNickWidth = max(44, gutterWidth - (style.showTimestamps ? 28 : 20) - tsWidth)
 
         let line = NSMutableAttributedString()
-        line.append(NSAttributedString(
-            string: "\(tsString)\t",
-            attributes: [
-                .font: gutterFont,
-                .foregroundColor: NSColor.tertiaryLabelColor,
-            ]
-        ))
+        if style.showTimestamps {
+            line.append(NSAttributedString(
+                string: style.indentNicks ? "\(tsString)\t" : "\(tsString) ",
+                attributes: [
+                    .font: gutterFont,
+                    .foregroundColor: NSColor.tertiaryLabelColor,
+                ]
+            ))
+        } else if style.indentNicks {
+            line.append(NSAttributedString(string: "\t", attributes: [.font: gutterFont]))
+        }
+
+        let resolvedNickColor: NSColor = {
+            if msg.isSelf {
+                return NSColor.controlAccentColor
+            }
+            if style.coloredNicks {
+                return NickColor.nsColor(for: msg.senderNick, isDark: isDark)
+            }
+            return IrcEventPalette.nsClassicNickColor(isDark: isDark, palette: palette)
+        }()
 
         switch msg.kind {
         case .privmsg:
-            var remainingWidth = maxNickWidth
-            if !msg.senderPrefixes.isEmpty {
-                let prefixAttr = NSAttributedString(
-                    string: msg.senderPrefixes,
+            if style.indentNicks {
+                var remainingWidth = maxNickWidth
+                if !msg.senderPrefixes.isEmpty {
+                    let prefixAttr = NSAttributedString(
+                        string: msg.senderPrefixes,
+                        attributes: [
+                            .font: gutterBoldFont,
+                            .foregroundColor: NSColor.systemOrange,
+                        ]
+                    )
+                    line.append(prefixAttr)
+                    remainingWidth = max(24, remainingWidth - prefixAttr.size().width)
+                }
+                let nickFont = msg.isSelf ? gutterBoldFont : gutterFont
+                let clippedNick = truncateText(msg.senderNick, font: nickFont, maxWidth: remainingWidth)
+                line.append(NSAttributedString(
+                    string: clippedNick,
+                    attributes: [
+                        .font: nickFont,
+                        .foregroundColor: resolvedNickColor,
+                    ]
+                ))
+            } else {
+                line.append(NSAttributedString(
+                    string: "<\(msg.senderPrefixes)\(msg.senderNick)>",
                     attributes: [
                         .font: gutterBoldFont,
-                        .foregroundColor: NSColor.systemOrange,
+                        .foregroundColor: resolvedNickColor,
                     ]
-                )
-                line.append(prefixAttr)
-                remainingWidth = max(24, remainingWidth - prefixAttr.size().width)
+                ))
             }
-            let nickFont = msg.isSelf ? gutterBoldFont : gutterSemiboldFont
-            let nickColor = msg.isSelf
-                ? NSColor.controlAccentColor
-                : NickColor.nsColor(for: msg.senderNick, isDark: isDark)
-            let clippedNick = truncateText(msg.senderNick, font: nickFont, maxWidth: remainingWidth)
-            line.append(NSAttributedString(
-                string: clippedNick,
-                attributes: [
-                    .font: nickFont,
-                    .foregroundColor: nickColor,
-                ]
-            ))
 
         case .notice:
             let label = "-\(msg.senderNick)-"
-            let clipped = truncateText(label, font: gutterSemiboldFont, maxWidth: maxNickWidth)
+            let clipped = style.indentNicks
+                ? truncateText(label, font: gutterBoldFont, maxWidth: maxNickWidth)
+                : label
             line.append(NSAttributedString(
                 string: clipped,
                 attributes: [
-                    .font: gutterSemiboldFont,
+                    .font: gutterBoldFont,
                     .foregroundColor: NSColor.systemOrange,
                 ]
             ))
@@ -866,12 +1017,12 @@ private enum TranscriptFormatter {
                 string: "*",
                 attributes: [
                     .font: gutterBoldFont,
-                    .foregroundColor: eventNSColor(for: msg.kind, isDark: isDark),
+                    .foregroundColor: eventNSColor(for: msg, isDark: isDark, palette: palette),
                 ]
             ))
         }
 
-        line.append(NSAttributedString(string: "\t", attributes: [.font: bodyFont]))
+        line.append(NSAttributedString(string: style.indentNicks ? "\t" : " ", attributes: [.font: bodyFont]))
 
         // Body content
         let bodyStartIndex = line.length
@@ -893,7 +1044,9 @@ private enum TranscriptFormatter {
                 string: "\(msg.senderNick) ",
                 attributes: [
                     .font: bodyBoldFont,
-                    .foregroundColor: NickColor.nsColor(for: msg.senderNick, isDark: isDark),
+                    .foregroundColor: style.coloredNicks
+                        ? NickColor.nsColor(for: msg.senderNick, isDark: isDark)
+                        : IrcEventPalette.nsClassicNickColor(isDark: isDark, palette: palette),
                 ]
             )
             line.append(nickAttr)
@@ -936,7 +1089,7 @@ private enum TranscriptFormatter {
                 string: msg.content,
                 attributes: [
                     .font: bodyFont,
-                    .foregroundColor: eventNSColor(for: msg.kind, isDark: isDark),
+                    .foregroundColor: eventNSColor(for: msg, isDark: isDark, palette: palette),
                 ]
             ))
             applyLinkAttributes(in: line, range: NSRange(location: bodyStartIndex, length: line.length - bodyStartIndex))
@@ -967,12 +1120,15 @@ private enum TranscriptFormatter {
         return result
     }
 
-    private static func eventNSColor(for kind: MessageKind, isDark: Bool) -> NSColor {
-        switch kind {
-        case .join: return IrcEventPalette.nsJoinColor(isDark: isDark)
-        case .part, .quit: return IrcEventPalette.nsPartQuitColor(isDark: isDark)
-        case .nick: return IrcEventPalette.nsNickColor(isDark: isDark)
-        case .mode, .topic: return IrcEventPalette.nsModeTopicColor(isDark: isDark)
+    private static func eventNSColor(for msg: ChatMessage, isDark: Bool, palette: AquaColorPalette) -> NSColor {
+        if msg.kind == .part && msg.content.contains("was kicked by") {
+            return IrcEventPalette.nsKickColor(isDark: isDark, palette: palette)
+        }
+        switch msg.kind {
+        case .join: return IrcEventPalette.nsJoinColor(isDark: isDark, palette: palette)
+        case .part, .quit: return IrcEventPalette.nsPartQuitColor(isDark: isDark, palette: palette)
+        case .nick: return IrcEventPalette.nsNickColor(isDark: isDark, palette: palette)
+        case .mode, .topic: return IrcEventPalette.nsModeTopicColor(isDark: isDark, palette: palette)
         case .standardReply: return .systemBlue
         default: return .secondaryLabelColor
         }

@@ -59,7 +59,13 @@ struct RelaypointCoreTests {
         let connected = waitUntil(timeout: 5.0) {
             guard let lab = store.servers.first(where: { $0.config.id == "loopback-lab" }) else { return false }
             return lab.phase == .connected
-                && lab.buffers.contains(where: { $0.name == "#relaypoint" && $0.joined && !$0.members.isEmpty })
+                && lab.buffers.contains(where: {
+                    $0.name == "#relaypoint"
+                        && $0.joined
+                        && !$0.members.isEmpty
+                        && $0.channelModes.contains("n")
+                        && $0.channelModes.contains("t")
+                })
         }
         #expect(connected, "Loopback Lab should connect and join #relaypoint")
         #expect(store.selectedServer?.config.id == "loopback-lab")
@@ -374,5 +380,140 @@ struct RelaypointCoreTests {
         #expect(updated.messages.count > beforeCount)
         #expect(Set(updated.messages.map(\.id)).count == updated.messages.count)
         #expect(updated.messages.contains(where: { $0.content.contains("[Burst #1/250]") }))
+    }
+
+    @Test
+    @MainActor
+    func xchatAquaPreferencesBackwardCompatAndRoundTrip() throws {
+        let legacyJson = """
+        {
+          "theme": "dark",
+          "compactTypography": true,
+          "timestampStyle": "seconds24h",
+          "showJoinPartQuit": false,
+          "enableNotifications": true,
+          "fontStyle": "monospace",
+          "highlightKeywords": ["aqua", "azure"]
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(UserPreferences.self, from: Data(legacyJson.utf8))
+        #expect(decodedLegacy.theme == .dark)
+        #expect(decodedLegacy.compactTypography == true)
+        #expect(decodedLegacy.timestampStyle == .seconds24h)
+        #expect(decodedLegacy.showJoinPartQuit == false)
+        #expect(decodedLegacy.fontStyle == .monospace)
+        #expect(decodedLegacy.highlightKeywords == ["aqua", "azure"])
+        #expect(decodedLegacy.channelSwitcherStyle == .tabs)
+        #expect(decodedLegacy.tabBarPosition == .top)
+        #expect(decodedLegacy.colorPalette == .xchatAqua)
+        #expect(decodedLegacy.showLagMeters == true)
+        #expect(decodedLegacy.eventAlerts.count == AlertEventKind.allCases.count)
+
+        let tempDbUrl = FileManager.default.temporaryDirectory
+            .appendingPathComponent("relaypoint-swift-aqua-prefs-\(UUID().uuidString).sqlite3")
+        defer { try? FileManager.default.removeItem(at: tempDbUrl) }
+
+        do {
+            let store = try RelaypointStore(
+                dbPath: tempDbUrl.path,
+                defaultNick: "aquatest",
+                disableOsVault: true
+            )
+            store.preferences.channelSwitcherStyle = .tabsAndSidebar
+            store.preferences.tabBarPosition = .bottom
+            store.preferences.colorPalette = .modernAzure
+            store.preferences.fontStyle = .sfMono
+            store.preferences.fontSize = 14.0
+            store.preferences.nickCompletionSuffix = ", "
+            store.preferences.showUserlistPrefixes = true
+            store.preferences.alertsOnlyWhenInactive = false
+            store.preferences.bounceDockContinuously = true
+            if let idx = store.preferences.eventAlerts.firstIndex(where: { $0.kind == .privateMessage }) {
+                store.preferences.eventAlerts[idx].soundName = "Ping"
+                store.preferences.eventAlerts[idx].bounceDock = false
+            }
+            store.savePreferences()
+        }
+
+        let reopened = try RelaypointStore(
+            dbPath: tempDbUrl.path,
+            defaultNick: "aquatest",
+            disableOsVault: true
+        )
+        #expect(reopened.preferences.channelSwitcherStyle == .tabsAndSidebar)
+        #expect(reopened.preferences.tabBarPosition == .bottom)
+        #expect(reopened.preferences.colorPalette == .modernAzure)
+        #expect(reopened.preferences.fontStyle == .sfMono)
+        #expect(reopened.preferences.fontSize == 14.0)
+        #expect(reopened.preferences.nickCompletionSuffix == ", ")
+        #expect(reopened.preferences.showUserlistPrefixes == true)
+        #expect(reopened.preferences.alertsOnlyWhenInactive == false)
+        #expect(reopened.preferences.bounceDockContinuously == true)
+        let dmRule = reopened.preferences.alertRule(for: .privateMessage)
+        #expect(dmRule.soundName == "Ping")
+        #expect(dmRule.bounceDock == false)
+    }
+
+    @Test
+    @MainActor
+    func openTabsOrderingNickSuffixAndUnreadWatermarks() throws {
+        let members = [
+            MemberInfo(nick: "alice", prefixes: "@", user: nil, host: nil, account: nil, realname: nil, isAway: false, awayMessage: nil),
+        ]
+        #expect(NickCompleter.complete(input: "ali", members: members, startOfLineSuffix: ", ") == "alice, ")
+
+        let store = try RelaypointStore(dbPath: ":memory:", defaultNick: "tabtest")
+        func waitUntil(timeout: TimeInterval, _ predicate: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                store.drainPendingEvents()
+                if predicate() { return true }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            return false
+        }
+
+        let ready = waitUntil(timeout: 5.0) {
+            store.openTabs.contains(where: { $0.bufferName == "#relaypoint" && $0.joined })
+        }
+        #expect(ready)
+
+        let tabs = store.openTabs
+        let consoleTab = try #require(tabs.first(where: { $0.kind == .serverConsole }))
+        #expect(consoleTab.displayTitle != "*status")
+
+        let beforeSelected = store.selectedBuffer?.name
+        store.selectAdjacentTab(delta: 1)
+        let afterNext = store.selectedBuffer?.name
+        if tabs.count > 1 {
+            #expect(afterNext != beforeSelected)
+        }
+
+        store.selectBuffer(serverId: "loopback-lab", bufferName: "*status")
+        store.selectBuffer(serverId: "loopback-lab", bufferName: "#relaypoint")
+        let initialCount = store.selectedBuffer?.messages.count ?? 0
+        store.triggerMockMention()
+        let gotMention = waitUntil(timeout: 3.0) {
+            (store.selectedBuffer?.messages.count ?? 0) > initialCount
+        }
+        #expect(gotMention)
+        #expect(store.unreadMarkerMessageId(for: "loopback-lab", bufferName: "#relaypoint") == nil)
+
+        // Switching away and receiving another message creates a valid unread watermark divider.
+        store.selectBuffer(serverId: "loopback-lab", bufferName: "*status")
+        store.triggerMockMention()
+        let gotNewInChannel = waitUntil(timeout: 3.0) {
+            let chan = store.servers.first(where: { $0.config.id == "loopback-lab" })?.buffers.first(where: { $0.name == "#relaypoint" })
+            return (chan?.unreadCount ?? 0) > 0 || (chan?.mentionCount ?? 0) > 0
+        }
+        #expect(gotNewInChannel)
+        let marker = store.unreadMarkerMessageId(for: "loopback-lab", bufferName: "#relaypoint")
+        #expect(marker != nil)
+
+        // Switching back preserves the divider while viewing, then clears once the user participates.
+        store.selectBuffer(serverId: "loopback-lab", bufferName: "#relaypoint")
+        #expect(store.unreadMarkerMessageId(for: "loopback-lab", bufferName: "#relaypoint") == marker)
+        store.sendUserInput("ack")
+        #expect(store.unreadMarkerMessageId(for: "loopback-lab", bufferName: "#relaypoint") == nil)
     }
 }

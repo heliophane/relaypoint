@@ -8,120 +8,212 @@ struct MainWindowView: View {
     @Binding var showHistorySearch: Bool
     @Binding var showAddServer: Bool
     @Binding var editingServer: ServerConfig?
-    @Binding var showSettings: Bool
 
-    @LocalState private var columnVisibility: NavigationSplitViewVisibility = .all
-    @LocalState private var topicDraft: String = ""
-    @LocalState private var isEditingTopic: Bool = false
-    @LocalState private var dragStartHeight: CGFloat? = nil
+    @Environment(\.openWindow) private var openWindow
 
-    private let classicModeFlags: [(Character, String)] = [
-        ("t", "Topic Lock (+t)"),
-        ("n", "No External Messages (+n)"),
-        ("s", "Secret (+s)"),
-        ("i", "Invite Only (+i)"),
-        ("p", "Private (+p)"),
-        ("m", "Moderated (+m)"),
-        ("k", "Channel Key (+k)"),
-        ("l", "User Limit (+l)"),
-    ]
+    @LocalState private var sidebarWidth: CGFloat = 216
+    @LocalState private var sidebarDragStartWidth: CGFloat? = nil
+    @LocalState private var userlistWidth: CGFloat = 196
+    @LocalState private var userlistDragStartWidth: CGFloat? = nil
+    @LocalState private var devToolsDragStartHeight: CGFloat? = nil
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            ServerSidebarView(
-                store: store,
-                onAddServer: {
-                    editingServer = nil
-                    showAddServer = true
-                },
-                onEditServer: { cfg in
-                    editingServer = cfg
-                    showAddServer = true
-                },
-                onOpenQuickSwitcher: {
-                    showQuickSwitcher = true
-                },
-                onOpenSettings: {
-                    showSettings = true
-                }
-            )
-            .navigationSplitViewColumnWidth(min: 215, ideal: 238, max: 300)
-        } detail: {
+        HStack(spacing: 0) {
+            if store.isSidebarVisible {
+                ServerSidebarView(
+                    store: store,
+                    onAddServer: {
+                        editingServer = nil
+                        showAddServer = true
+                    },
+                    onEditServer: { cfg in
+                        editingServer = cfg
+                        showAddServer = true
+                    },
+                    onOpenQuickSwitcher: {
+                        showQuickSwitcher = true
+                    },
+                    onOpenSettings: {
+                        openPreferences(pane: .remoteDaemon)
+                    }
+                )
+                .frame(width: sidebarWidth)
+                .background(.ultraThinMaterial)
+
+                AquaSplitDivider(
+                    onDragChanged: { delta in
+                        let baseline = sidebarDragStartWidth ?? sidebarWidth
+                        if sidebarDragStartWidth == nil {
+                            sidebarDragStartWidth = baseline
+                        }
+                        sidebarWidth = min(max(baseline + delta, 175), 310)
+                    },
+                    onDragEnded: {
+                        sidebarDragStartWidth = nil
+                    }
+                )
+            }
+
             VStack(spacing: 0) {
-                topicAndModesBar
+                if store.isTabBarVisible && store.preferences.tabBarPosition == .top {
+                    ChannelTabBar(
+                        store: store,
+                        position: .top,
+                        onAddServer: {
+                            editingServer = nil
+                            showAddServer = true
+                        },
+                        onEditServer: { cfg in
+                            editingServer = cfg
+                            showAddServer = true
+                        },
+                        onOpenQuickSwitcher: {
+                            showQuickSwitcher = true
+                        }
+                    )
+                }
+
+                TopicModeBar(
+                    store: store,
+                    onEditServer: { cfg in
+                        editingServer = cfg
+                        showAddServer = true
+                    }
+                )
 
                 Divider()
 
-                ChatTimelineView(store: store, onOpenSettings: {
-                    showSettings = true
-                })
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        ChatTimelineView(store: store) {
+                            openPreferences(pane: .remoteDaemon)
+                        }
 
-                Divider()
+                        Divider()
 
-                CommandInputBar(store: store)
+                        CommandInputBar(store: store)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(nsColor: .textBackgroundColor))
+
+                    if store.isMemberListVisible {
+                        AquaSplitDivider(
+                            onDragChanged: { delta in
+                                let baseline = userlistDragStartWidth ?? userlistWidth
+                                if userlistDragStartWidth == nil {
+                                    userlistDragStartWidth = baseline
+                                }
+                                userlistWidth = min(max(baseline - delta, 165), 290)
+                            },
+                            onDragEnded: {
+                                userlistDragStartWidth = nil
+                            }
+                        )
+
+                        MemberListView(store: store)
+                            .frame(width: userlistWidth)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if store.isTabBarVisible && store.preferences.tabBarPosition == .bottom {
+                    ChannelTabBar(
+                        store: store,
+                        position: .bottom,
+                        onAddServer: {
+                            editingServer = nil
+                            showAddServer = true
+                        },
+                        onEditServer: { cfg in
+                            editingServer = cfg
+                            showAddServer = true
+                        },
+                        onOpenQuickSwitcher: {
+                            showQuickSwitcher = true
+                        }
+                    )
+                }
 
                 if store.isDevToolsVisible {
                     devToolsDrawer
                         .padding(.horizontal, 10)
                         .padding(.bottom, 10)
-                        .padding(.top, 4)
+                        .padding(.top, 6)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .background(Color(nsColor: .textBackgroundColor))
-            .navigationTitle(windowTitle)
-            .navigationSubtitle(windowSubtitle)
-            .inspector(isPresented: $store.isMemberListVisible) {
-                MemberListView(store: store)
-                    .inspectorColumnWidth(min: 195, ideal: 216, max: 265)
-            }
-            .toolbar {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if let insp = store.selectedInspector, insp.tls.enabled {
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                store.isDevToolsVisible = true
-                                store.devToolsTab = .stateInspector
-                            }
-                        } label: {
-                            Image(systemName: insp.tls.verified ? "lock.shield.fill" : "lock.trianglebadge.exclamationmark")
-                                .foregroundStyle(insp.tls.verified ? .green : .orange)
-                        }
-                        .help(insp.tls.verified ? "TLS Verified — Open Connection Inspector" : "TLS Unverified — Open Connection Inspector")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .navigationTitle(windowTitle)
+        .navigationSubtitle(windowSubtitle)
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        store.toggleSidebar()
                     }
-
-                    Button {
-                        showQuickSwitcher = true
-                    } label: {
-                        Label("Jump", systemImage: "bolt.horizontal.circle")
-                    }
-                    .help("Quick Switcher (⌘K)")
-
-                    Button {
-                        showHistorySearch = true
-                    } label: {
-                        Label("Search", systemImage: "magnifyingglass")
-                    }
-                    .help("Search Local History (⌘F)")
-
-                    Button {
-                        withAnimation(.snappy(duration: 0.2)) {
-                            store.isDevToolsVisible.toggle()
-                        }
-                    } label: {
-                        Label("DevTools", systemImage: "wrench.and.screwdriver")
-                    }
-                    .help("Toggle Protocol DevTools (⌥⌘I)")
-
-                    Button {
-                        withAnimation(.snappy(duration: 0.2)) {
-                            store.isMemberListVisible.toggle()
-                        }
-                    } label: {
-                        Label("Userlist", systemImage: "sidebar.right")
-                    }
-                    .help("Toggle User List (⌥⌘U)")
+                } label: {
+                    Label("Sidebar", systemImage: "sidebar.left")
                 }
+                .help("Toggle Network Sidebar (⌥⌘S)")
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                if store.sessionMode == .remote {
+                    remoteStatusToolbarButton
+                }
+
+                if let insp = store.selectedInspector, insp.tls.enabled {
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            store.isDevToolsVisible = true
+                            store.devToolsTab = .stateInspector
+                        }
+                    } label: {
+                        Image(systemName: insp.tls.verified ? "lock.shield.fill" : "lock.trianglebadge.exclamationmark")
+                            .foregroundStyle(insp.tls.verified ? .green : .orange)
+                    }
+                    .help(insp.tls.verified ? "TLS Verified — Open Connection Inspector" : "TLS Unverified — Open Connection Inspector")
+                }
+
+                Button {
+                    showQuickSwitcher = true
+                } label: {
+                    Label("Jump", systemImage: "bolt.horizontal.circle")
+                }
+                .help("Quick Switcher (⌘K)")
+
+                Button {
+                    showHistorySearch = true
+                } label: {
+                    Label("Search", systemImage: "magnifyingglass")
+                }
+                .help("Search History (⌘F)")
+
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        store.isDevToolsVisible.toggle()
+                    }
+                } label: {
+                    Label("DevTools", systemImage: "wrench.and.screwdriver")
+                }
+                .help("Toggle Protocol DevTools (⌥⌘I)")
+
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        store.isMemberListVisible.toggle()
+                    }
+                } label: {
+                    Label("Userlist", systemImage: "sidebar.right")
+                }
+                .help("Toggle User List (⌥⌘U)")
+
+                Button {
+                    openPreferences(pane: nil)
+                } label: {
+                    Label("Preferences", systemImage: "gearshape")
+                }
+                .help("Preferences (⌘,)")
             }
         }
         .sheet(isPresented: $showQuickSwitcher) {
@@ -136,142 +228,67 @@ struct MainWindowView: View {
             ServerConfigSheet(store: store, existingConfig: editingServer)
                 .presentationBackground(.ultraThinMaterial)
         }
-        .sheet(isPresented: $showSettings) {
-            SettingsView(store: store)
-                .presentationBackground(.ultraThinMaterial)
+    }
+
+    private func openPreferences(pane: PreferencesPane?) {
+        if let pane {
+            store.selectedPreferencesPane = pane
         }
-        .onChange(of: store.selectedBuffer?.id) { _, _ in
-            isEditingTopic = false
-            topicDraft = store.selectedBuffer?.topic ?? ""
-        }
+        openWindow(id: "preferences")
     }
 
     private var windowTitle: String {
         guard let srv = store.selectedServer else { return "Relaypoint" }
-        let net = store.selectedInspector?.networkName ?? srv.config.name
-        let bufName = store.selectedBuffer?.name ?? "*status"
-        return "Relaypoint: \(srv.currentNick) @ \(net) / \(bufName)"
+        let net = srv.config.isMock
+            ? (store.selectedInspector?.networkName ?? srv.config.name)
+            : (store.selectedInspector?.networkName ?? srv.config.host)
+        let bufName = store.selectedBuffer?.kind == .serverConsole
+            ? "*status"
+            : (store.selectedBuffer?.name ?? "*status")
+        return "\(net) / \(bufName)"
     }
 
     private var windowSubtitle: String {
         guard let srv = store.selectedServer else { return "" }
-        var parts = [srv.phase.label]
+        var parts = [srv.currentNick]
+        if srv.phase != .connected {
+            parts.append(srv.phase.label)
+        }
         if let modes = store.selectedBuffer?.channelModes, !modes.isEmpty {
             parts.append(modes)
         }
         if let rtt = store.selectedInspector?.latency.lastRttMs {
             parts.append("\(rtt) ms")
         }
+        if store.sessionMode == .remote {
+            parts.append("Remote")
+        }
         return parts.joined(separator: " · ")
     }
 
     @ViewBuilder
-    private var topicAndModesBar: some View {
-        let buffer = store.selectedBuffer
-        let server = store.selectedServer
+    private var remoteStatusToolbarButton: some View {
+        let state = store.remoteStatus?.state ?? .connecting
+        let dotColor: Color = {
+            switch state {
+            case .connected: return .green
+            case .connecting, .authenticating, .reconnecting: return .orange
+            case .authFailed, .error, .disconnected: return .red
+            }
+        }()
 
-        HStack(spacing: 8) {
-            if let buffer, buffer.kind == .channel {
-                if isEditingTopic {
-                    TextField("Set channel topic…", text: $topicDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.callout)
-                        .onSubmit {
-                            store.setTopic(topicDraft)
-                            isEditingTopic = false
-                        }
-                        .onKeyPress(.escape) {
-                            isEditingTopic = false
-                            return .handled
-                        }
-                    Button("Save") {
-                        store.setTopic(topicDraft)
-                        isEditingTopic = false
-                    }
-                    .controlSize(.small)
-                    .fixedSize(horizontal: true, vertical: false)
-                    Button("Cancel") {
-                        isEditingTopic = false
-                    }
-                    .controlSize(.small)
-                    .fixedSize(horizontal: true, vertical: false)
-                } else {
-                    Text(buffer.topic ?? "No topic set")
-                        .font(.callout)
-                        .foregroundStyle(buffer.topic == nil ? .tertiary : .primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                        .onTapGesture(count: 2) {
-                            topicDraft = buffer.topic ?? ""
-                            isEditingTopic = true
-                        }
-                        .help(buffer.topic ?? "Double-click to set topic")
-                }
-
-                // Classic HexChat / XChat Aqua Channel Mode Bar (T N S I P M K L)
-                HStack(spacing: 2) {
-                    ForEach(classicModeFlags, id: \.0) { flag, tooltip in
-                        let isActive = buffer.channelModes.contains(flag)
-                        Button {
-                            store.toggleChannelMode(flag)
-                        } label: {
-                            Text(String(flag).uppercased())
-                                .font(.system(size: 10, weight: isActive ? .bold : .medium, design: .monospaced))
-                                .frame(width: 19, height: 19)
-                                .background(
-                                    isActive ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.08),
-                                    in: RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                )
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .stroke(isActive ? Color.accentColor.opacity(0.6) : Color.secondary.opacity(0.22), lineWidth: 0.75)
-                                }
-                                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(tooltip)
-                    }
-                }
-                .fixedSize(horizontal: true, vertical: false)
-            } else if let srv = server {
+        Button {
+            openPreferences(pane: .remoteDaemon)
+        } label: {
+            HStack(spacing: 5) {
                 Circle()
-                    .fill(srv.phase == .connected ? Color.green : (srv.phase == .error ? Color.red : Color.orange))
-                    .frame(width: 7, height: 7)
-                Text("\(srv.config.name) — \(srv.config.isMock ? "Loopback IRCv3 Test Harness" : "\(srv.config.host):\(srv.config.port)")")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer()
-                Button("Edit / Auth…") {
-                    editingServer = srv.config
-                    showAddServer = true
-                }
-                .liquidGlassButton()
-                .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
-
-                if srv.phase == .disconnected || srv.phase == .error {
-                    Button("Connect") {
-                        store.connectServer(srv.config.id)
-                    }
-                    .liquidGlassButton(prominent: true)
-                    .controlSize(.small)
-                    .fixedSize(horizontal: true, vertical: false)
-                } else {
-                    Button("Disconnect") {
-                        store.disconnectServer(srv.config.id)
-                    }
-                    .liquidGlassButton()
-                    .controlSize(.small)
-                    .fixedSize(horizontal: true, vertical: false)
-                }
+                    .fill(dotColor)
+                    .frame(width: 6.5, height: 6.5)
+                Text(state == .connected ? (store.remoteStatus?.rttMs.map { "Remote \($0)ms" } ?? "Remote") : state.label)
+                    .font(.caption.weight(.medium))
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.bar)
+        .help("Remote Daemon Settings")
     }
 
     @ViewBuilder
@@ -295,15 +312,15 @@ struct MainWindowView: View {
             .gesture(
                 DragGesture(minimumDistance: 1)
                     .onChanged { value in
-                        let baseline = dragStartHeight ?? store.devToolsHeight
-                        if dragStartHeight == nil {
-                            dragStartHeight = baseline
+                        let baseline = devToolsDragStartHeight ?? store.devToolsHeight
+                        if devToolsDragStartHeight == nil {
+                            devToolsDragStartHeight = baseline
                         }
                         let next = baseline - value.translation.height
                         store.devToolsHeight = min(max(next, 190), 480)
                     }
                     .onEnded { _ in
-                        dragStartHeight = nil
+                        devToolsDragStartHeight = nil
                     }
             )
 

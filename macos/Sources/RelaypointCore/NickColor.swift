@@ -38,7 +38,11 @@ public enum NickCompleter {
         "/notice", "/mode", "/kick", "/invite", "/raw", "/clear", "/help",
     ]
 
-    public static func complete(input: String, members: [MemberInfo]) -> String? {
+    public static func complete(
+        input: String,
+        members: [MemberInfo],
+        startOfLineSuffix: String = ": "
+    ) -> String? {
         guard !input.isEmpty else { return nil }
 
         // Slash command completion when typing `/...` without spaces yet
@@ -62,7 +66,7 @@ public enum NickCompleter {
 
         guard let match = candidates.first else { return nil }
         let isStartOfMessage = parts.count == 1
-        let suffix = isStartOfMessage ? ": " : " "
+        let suffix = isStartOfMessage ? startOfLineSuffix : " "
         let leading = parts.dropLast().joined(separator: " ")
         return leading.isEmpty ? "\(match)\(suffix)" : "\(leading) \(match)\(suffix)"
     }
