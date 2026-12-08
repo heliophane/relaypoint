@@ -520,3 +520,272 @@ fn nickserv_fallback_identifies_on_001_and_redacts_raw_log() {
     assert!(raw.iter().any(|r| r.raw_line == "PRIVMSG NickServ :IDENTIFY [redacted]"));
     assert!(!raw.iter().any(|r| r.raw_line.contains("relaypoint-demo")));
 }
+
+#[test]
+fn part_buffer_closes_channels_and_dms_and_emits_buffer_removed() {
+    let engine = RelaypointEngine::new(
+        EngineConfig {
+            db_path: ":memory:".to_string(),
+            default_nick: "parttest".to_string(),
+            skip_default_seed: false,
+            disable_os_vault: true,
+            ..Default::default()
+        },
+        None,
+        std::ptr::null_mut(),
+    )
+    .expect("create engine");
+
+    let connected = wait_until(Duration::from_secs(5), || {
+        let _ = engine.drain_events(256);
+        let snap = engine.snapshot();
+        snap.servers.iter().any(|s| {
+            s.config.id == "loopback-lab"
+                && s.phase == ConnectionPhase::Connected
+                && s.buffers.iter().any(|b| b.name == "#relaypoint" && b.joined)
+        })
+    });
+    assert!(connected, "Loopback Lab should connect and join #relaypoint");
+
+    let _ = engine.drain_events(1024);
+
+    // 1. Closing joined channel #relaypoint removes it, emits BufferRemoved, and stays gone after PART echo
+    let res = engine.dispatch(EngineCommand::PartBuffer {
+        server_id: "loopback-lab".into(),
+        buffer_name: "#relaypoint".into(),
+        reason: None,
+    });
+    assert!(res.ok);
+
+    let mut saw_channel_removed = false;
+    let mut saw_part_wire = false;
+    let channel_closed = wait_until(Duration::from_secs(3), || {
+        for ev in engine.drain_events(256) {
+            if let EngineEvent::BufferRemoved {
+                server_id,
+                buffer_name,
+            } = ev
+            {
+                if server_id == "loopback-lab" && buffer_name.eq_ignore_ascii_case("#relaypoint") {
+                    saw_channel_removed = true;
+                }
+            }
+        }
+        let raw = engine.raw_log("loopback-lab", 500);
+        if raw.iter().any(|r| r.raw_line.contains("PART #relaypoint")) {
+            saw_part_wire = true;
+        }
+        saw_channel_removed && saw_part_wire
+    });
+    assert!(channel_closed, "Expected BufferRemoved and PART wire exchange");
+
+    // Ensure PART echo from loopback server does not recreate #relaypoint
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = engine.drain_events(256);
+    let snap_after_part = engine.snapshot();
+    let lab = snap_after_part
+        .servers
+        .iter()
+        .find(|s| s.config.id == "loopback-lab")
+        .unwrap();
+    assert!(
+        !lab.buffers
+            .iter()
+            .any(|b| b.name.eq_ignore_ascii_case("#relaypoint")),
+        "Closed channel should stay removed after PART echo"
+    );
+
+    // 2. Opening and closing a DM removes it and emits BufferRemoved
+    assert!(
+        engine
+            .dispatch(EngineCommand::OpenDirectMessage {
+                server_id: "loopback-lab".into(),
+                nick: "alice".into(),
+            })
+            .ok
+    );
+    assert!(
+        engine
+            .snapshot()
+            .servers
+            .iter()
+            .find(|s| s.config.id == "loopback-lab")
+            .unwrap()
+            .buffers
+            .iter()
+            .any(|b| b.name.eq_ignore_ascii_case("alice"))
+    );
+
+    let _ = engine.drain_events(256);
+    assert!(
+        engine
+            .dispatch(EngineCommand::PartBuffer {
+                server_id: "loopback-lab".into(),
+                buffer_name: "ALICE".into(),
+                reason: None,
+            })
+            .ok
+    );
+    let events = engine.drain_events(256);
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        EngineEvent::BufferRemoved { server_id, buffer_name }
+        if server_id == "loopback-lab" && buffer_name.eq_ignore_ascii_case("alice")
+    )));
+    assert!(
+        !engine
+            .snapshot()
+            .servers
+            .iter()
+            .find(|s| s.config.id == "loopback-lab")
+            .unwrap()
+            .buffers
+            .iter()
+            .any(|b| b.name.eq_ignore_ascii_case("alice"))
+    );
+
+    // 3. Attempting PartBuffer on *status returns ok == false and keeps *status
+    let status_res = engine.dispatch(EngineCommand::PartBuffer {
+        server_id: "loopback-lab".into(),
+        buffer_name: "*status".into(),
+        reason: None,
+    });
+    assert!(!status_res.ok);
+    assert!(
+        engine
+            .snapshot()
+            .servers
+            .iter()
+            .find(|s| s.config.id == "loopback-lab")
+            .unwrap()
+            .buffers
+            .iter()
+            .any(|b| b.name == "*status")
+    );
+
+    // 4. Closing a channel buffer on a disconnected server removes it and emits BufferRemoved
+    assert!(
+        engine
+            .dispatch(EngineCommand::DisconnectServer {
+                server_id: "loopback-lab".into(),
+                reason: None,
+            })
+            .ok
+    );
+    let disconnected = wait_until(Duration::from_secs(3), || {
+        let _ = engine.drain_events(256);
+        engine
+            .snapshot()
+            .servers
+            .iter()
+            .find(|s| s.config.id == "loopback-lab")
+            .is_some_and(|s| s.phase == ConnectionPhase::Disconnected)
+    });
+    assert!(disconnected);
+
+    let _ = engine.drain_events(256);
+    let offline_res = engine.dispatch(EngineCommand::PartBuffer {
+        server_id: "loopback-lab".into(),
+        buffer_name: "#ircv3-lab".into(),
+        reason: None,
+    });
+    assert!(offline_res.ok);
+    let offline_events = engine.drain_events(256);
+    assert!(offline_events.iter().any(|ev| matches!(
+        ev,
+        EngineEvent::BufferRemoved { server_id, buffer_name }
+        if server_id == "loopback-lab" && buffer_name.eq_ignore_ascii_case("#ircv3-lab")
+    )));
+    assert!(
+        !engine
+            .snapshot()
+            .servers
+            .iter()
+            .find(|s| s.config.id == "loopback-lab")
+            .unwrap()
+            .buffers
+            .iter()
+            .any(|b| b.name.eq_ignore_ascii_case("#ircv3-lab"))
+    );
+}
+
+#[test]
+fn connect_server_supersedes_previous_generation_and_disconnect_cancels_cleanly() {
+    let engine = RelaypointEngine::new(
+        EngineConfig {
+            db_path: ":memory:".to_string(),
+            default_nick: "racetest".to_string(),
+            skip_default_seed: false,
+            disable_os_vault: true,
+            ..Default::default()
+        },
+        None,
+        std::ptr::null_mut(),
+    )
+    .expect("create engine");
+
+    // 1. Calling ConnectServer twice back-to-back must not let the superseded generation clobber Connected state
+    assert!(
+        engine
+            .dispatch(EngineCommand::ConnectServer {
+                server_id: "loopback-lab".into(),
+            })
+            .ok
+    );
+    assert!(
+        engine
+            .dispatch(EngineCommand::ConnectServer {
+                server_id: "loopback-lab".into(),
+            })
+            .ok
+    );
+
+    let connected = wait_until(Duration::from_secs(5), || {
+        let _ = engine.drain_events(256);
+        let snap = engine.snapshot();
+        snap.servers.iter().any(|s| {
+            s.config.id == "loopback-lab"
+                && s.phase == ConnectionPhase::Connected
+                && s.buffers.iter().any(|b| b.name == "#relaypoint" && b.joined)
+        })
+    });
+    assert!(
+        connected,
+        "Back-to-back ConnectServer should settle cleanly as Connected"
+    );
+
+    // Ensure superseded task does not drop the live connection shortly afterward
+    std::thread::sleep(Duration::from_millis(120));
+    let _ = engine.drain_events(256);
+    let still_connected = engine
+        .snapshot()
+        .servers
+        .iter()
+        .find(|s| s.config.id == "loopback-lab")
+        .is_some_and(|s| s.phase == ConnectionPhase::Connected);
+    assert!(still_connected, "Server should remain Connected");
+
+    // 2. DisconnectServer immediately transitions to Disconnected and clears joined state + members
+    assert!(
+        engine
+            .dispatch(EngineCommand::DisconnectServer {
+                server_id: "loopback-lab".into(),
+                reason: Some("Test disconnect".into()),
+            })
+            .ok
+    );
+    let snap_after_disc = engine.snapshot();
+    let lab = snap_after_disc
+        .servers
+        .iter()
+        .find(|s| s.config.id == "loopback-lab")
+        .unwrap();
+    assert_eq!(lab.phase, ConnectionPhase::Disconnected);
+    let chan = lab
+        .buffers
+        .iter()
+        .find(|b| b.name == "#relaypoint")
+        .unwrap();
+    assert!(!chan.joined);
+    assert!(chan.members.is_empty());
+}

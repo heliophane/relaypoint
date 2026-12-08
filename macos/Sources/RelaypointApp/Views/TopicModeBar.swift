@@ -38,9 +38,9 @@ struct TopicModeBar: View {
                 serverConsoleHeader(srv)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(.bar)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(colorScheme == .dark ? 0.03 : 0.02))
         .onChange(of: store.selectedBuffer?.id) { _, _ in
             isEditingTopic = false
             topicDraft = store.selectedBuffer?.topic ?? ""
@@ -56,13 +56,6 @@ struct TopicModeBar: View {
                 TextField("Set channel topic…", text: $topicDraft)
                     .textFieldStyle(.plain)
                     .font(.callout)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(Color.accentColor.opacity(0.65), lineWidth: 1)
-                    }
                     .onSubmit {
                         store.setTopic(topicDraft)
                         isEditingTopic = false
@@ -87,6 +80,17 @@ struct TopicModeBar: View {
                 .font(.caption)
                 .fixedSize(horizontal: true, vertical: false)
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05),
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(Color.accentColor.opacity(0.60), lineWidth: 1)
+            }
         } else {
             let topicText = buffer.topic?.isEmpty == false ? (buffer.topic ?? "") : "No topic set"
             let helpText: String = {
@@ -107,17 +111,8 @@ struct TopicModeBar: View {
                     .truncationMode(.tail)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.vertical, 2)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.85),
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.14), lineWidth: 0.75)
-            }
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
                 topicDraft = buffer.topic ?? ""
@@ -129,7 +124,7 @@ struct TopicModeBar: View {
 
     @ViewBuilder
     private func classicModeStrip(_ buffer: BufferSnapshot) -> some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 2) {
             ForEach(toggleableFlags, id: \.0) { flag, tooltip in
                 let isActive = buffer.channelModes.contains(flag)
                 modeSegmentButton(
@@ -228,14 +223,15 @@ struct TopicModeBar: View {
                 .padding(12)
             }
         }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 2)
         .background(
-            Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.65 : 0.9),
-            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05),
+            in: Capsule()
         )
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.18), lineWidth: 0.75)
+            Capsule()
+                .stroke(Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.08), lineWidth: 0.75)
         }
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -250,8 +246,11 @@ struct TopicModeBar: View {
         Button(action: action) {
             Text(label)
                 .font(.system(size: 10.5, weight: isActive ? .bold : .medium, design: .monospaced))
-                .frame(width: 18, height: 21)
-                .background(isActive ? Color.accentColor : Color.clear)
+                .frame(width: 19, height: 21)
+                .background(
+                    isActive ? Color.accentColor.opacity(0.90) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
                 .foregroundStyle(isActive ? Color.white : Color.primary.opacity(0.82))
         }
         .buttonStyle(.plain)
@@ -260,8 +259,8 @@ struct TopicModeBar: View {
 
     private var modeSegmentDivider: some View {
         Rectangle()
-            .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.14))
-            .frame(width: 0.75, height: 21)
+            .fill(Color.primary.opacity(0.10))
+            .frame(width: 0.75, height: 15)
     }
 
     private func applyLimit() {
@@ -306,18 +305,40 @@ struct TopicModeBar: View {
 
     @ViewBuilder
     private func serverConsoleHeader(_ srv: ServerSnapshot) -> some View {
+        let lastErr = store.selectedInspector?.reconnect.lastError
+        let phaseBadgeColor: Color = {
+            switch srv.phase {
+            case .connected: return .green
+            case .connecting, .registering, .reconnecting: return .orange
+            case .error: return .red
+            case .disconnected: return .secondary
+            }
+        }()
+
         AquaConnectionOrb(phase: srv.phase, size: 8)
         Text("\(srv.config.name) — \(srv.config.isMock ? "Loopback IRCv3 Test Harness" : "\(srv.config.host):\(srv.config.port)")")
             .font(.callout)
             .foregroundStyle(.secondary)
             .lineLimit(1)
 
-        if let insp = store.selectedInspector, !insp.authStatus.isEmpty {
+        if srv.phase != .connected {
+            let phaseText = srv.phase == .connecting || srv.phase == .registering || srv.phase == .reconnecting
+                ? "\(srv.phase.label)…"
+                : srv.phase.label
+            Text(phaseText)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(phaseBadgeColor.opacity(0.14), in: Capsule())
+                .foregroundStyle(phaseBadgeColor)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(lastErr ?? phaseText)
+        } else if let insp = store.selectedInspector, !insp.authStatus.isEmpty {
             Text(insp.authStatus)
                 .font(.caption2.weight(.medium))
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 7)
                 .padding(.vertical, 2)
-                .background(Color.secondary.opacity(0.12), in: Capsule())
+                .background(Color.secondary.opacity(0.14), in: Capsule())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
@@ -331,14 +352,39 @@ struct TopicModeBar: View {
         .font(.caption)
         .fixedSize(horizontal: true, vertical: false)
 
-        if srv.phase == .disconnected || srv.phase == .error {
+        switch srv.phase {
+        case .disconnected, .error:
             Button("Connect") {
                 store.connectServer(srv.config.id)
             }
             .liquidGlassButton(prominent: true)
             .controlSize(.small)
             .fixedSize(horizontal: true, vertical: false)
-        } else {
+
+        case .connecting, .registering:
+            Button("Cancel") {
+                store.disconnectServer(srv.config.id)
+            }
+            .buttonStyle(AquaBevelButtonStyle())
+            .font(.caption)
+            .fixedSize(horizontal: true, vertical: false)
+
+        case .reconnecting:
+            Button("Reconnect Now") {
+                store.connectServer(srv.config.id)
+            }
+            .liquidGlassButton(prominent: true)
+            .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
+
+            Button("Cancel") {
+                store.disconnectServer(srv.config.id)
+            }
+            .buttonStyle(AquaBevelButtonStyle())
+            .font(.caption)
+            .fixedSize(horizontal: true, vertical: false)
+
+        case .connected:
             Button("Disconnect") {
                 store.disconnectServer(srv.config.id)
             }

@@ -4,14 +4,19 @@ import SwiftUI
 struct CommandInputBar: View {
     @Bindable var store: RelaypointStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @LocalState private var inputText: String = ""
     @LocalState private var historyCursor: Int? = nil
     @LocalState private var showNickPopover: Bool = false
     @LocalState private var newNickDraft: String = ""
     @LocalState private var awayMessageDraft: String = ""
+    @LocalState private var isHoveringNickButton: Bool = false
     @FocusState private var isFocused: Bool
 
     var body: some View {
+        let cornerRadius: CGFloat = store.replyTargetMessage == nil ? 18 : 16
+        let hasInputText = !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
         VStack(spacing: 6) {
             if let reply = store.replyTargetMessage {
                 HStack(spacing: 8) {
@@ -35,15 +40,15 @@ struct CommandInputBar: View {
                     .help("Cancel Reply (Esc)")
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .padding(.vertical, 5)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(Color.accentColor.opacity(0.32), lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.accentColor.opacity(0.28), lineWidth: 0.75)
                 }
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 if store.preferences.showInputNickButton, let srv = store.selectedServer {
                     Button {
                         newNickDraft = srv.currentNick
@@ -59,10 +64,27 @@ struct CommandInputBar: View {
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
                         }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3.5)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            Capsule()
+                                .fill(
+                                    Color.primary.opacity(
+                                        isHoveringNickButton
+                                            ? (colorScheme == .dark ? 0.15 : 0.10)
+                                            : (colorScheme == .dark ? 0.10 : 0.065)
+                                    )
+                                )
+                        )
+                        .overlay {
+                            Capsule()
+                                .stroke(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10), lineWidth: 0.75)
+                        }
                     }
-                    .buttonStyle(AquaBevelButtonStyle())
+                    .buttonStyle(.plain)
+                    .onHover { inside in
+                        isHoveringNickButton = inside
+                    }
                     .help("Click to change nickname or Away status")
                     .popover(isPresented: $showNickPopover, arrowEdge: .top) {
                         VStack(alignment: .leading, spacing: 10) {
@@ -97,8 +119,7 @@ struct CommandInputBar: View {
                     }
                 }
 
-                // Classic recessed Aqua input field
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     TextField(
                         "Message \(store.selectedBuffer?.name ?? "*status") or /join /msg /nick /me /whois /raw…",
                         text: $inputText
@@ -129,31 +150,19 @@ struct CommandInputBar: View {
                         return .ignored
                     }
 
-                    if !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if hasInputText {
                         Button(action: submit) {
                             Image(systemName: "arrow.up.circle.fill")
-                                .font(.system(size: 15))
+                                .font(.system(size: 16))
                                 .foregroundStyle(Color.accentColor)
                         }
                         .buttonStyle(.plain)
                         .help("Send Message (Return)")
+                        .transition(.scale.combined(with: .opacity))
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4.5)
-                .background(
-                    Color(nsColor: .textBackgroundColor),
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(
-                            isFocused
-                                ? Color.accentColor.opacity(0.7)
-                                : Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.20),
-                            lineWidth: isFocused ? 1.25 : 0.75
-                        )
-                }
+                .padding(.vertical, 5)
+                .animation(.snappy(duration: 0.15), value: hasInputText)
 
                 if store.preferences.showInputHistoryMenu {
                     Menu {
@@ -180,26 +189,34 @@ struct CommandInputBar: View {
                     } label: {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 9.5, weight: .bold))
-                            .frame(width: 22, height: 22)
+                            .frame(width: 24, height: 24)
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(Color(nsColor: .controlBackgroundColor))
+                        Circle()
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.065))
                     )
                     .overlay {
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .stroke(Color.primary.opacity(0.18), lineWidth: 0.75)
+                        Circle()
+                            .stroke(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10), lineWidth: 0.75)
                     }
                     .fixedSize()
                     .help("Command History & Quick IRC Commands")
                 }
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.bar)
+        .liquidGlassBar(
+            cornerRadius: cornerRadius,
+            glassStyle: store.preferences.glassStyle,
+            reduceTransparency: reduceTransparency
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .stroke(isFocused ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
+        }
         .onAppear {
             isFocused = true
         }

@@ -8,6 +8,7 @@ struct MemberListView: View {
     @LocalState private var showFilter: Bool = false
     @LocalState private var filterText: String = ""
     @LocalState private var selectedNick: String? = nil
+    @LocalState private var hoveredNick: String? = nil
 
     var body: some View {
         let members = store.selectedBuffer?.members ?? []
@@ -46,9 +47,8 @@ struct MemberListView: View {
                 .buttonStyle(.plain)
                 .help(showFilter ? "Hide Nick Filter" : "Filter Channel Users")
             }
-            .padding(.horizontal, 8)
-            .frame(height: 26)
-            .background(.bar)
+            .padding(.horizontal, 10)
+            .frame(height: 30)
 
             if showFilter {
                 HStack(spacing: 5) {
@@ -59,18 +59,23 @@ struct MemberListView: View {
                         .textFieldStyle(.plain)
                         .font(.caption)
                 }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4.5)
+                .background(
+                    Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.065),
+                    in: Capsule()
+                )
                 .overlay {
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .stroke(Color.primary.opacity(0.14), lineWidth: 0.75)
+                    Capsule()
+                        .stroke(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10), lineWidth: 0.75)
                 }
-                .padding(.horizontal, 6)
-                .padding(.bottom, 5)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 6)
             }
 
-            Divider()
+            Rectangle()
+                .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                .frame(height: 0.75)
 
             if filtered.isEmpty {
                 VStack(spacing: 6) {
@@ -83,24 +88,25 @@ struct MemberListView: View {
                 }
                 .padding(.top, 28)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .background(Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.35 : 0.7))
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0.5) {
+                    LazyVStack(alignment: .leading, spacing: 1) {
                         ForEach(filtered) { member in
                             memberRow(member)
                         }
                     }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
                 }
                 .scrollContentBackground(.hidden)
-                .background(Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.35 : 0.7))
+                .liquidSoftScrollEdges([.top, .bottom])
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
 
             if store.preferences.showLagMeters || store.preferences.showUserlistButtons {
-                Divider()
+                Rectangle()
+                    .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                    .frame(height: 0.75)
             }
 
             if store.preferences.showLagMeters {
@@ -153,10 +159,10 @@ struct MemberListView: View {
                 .padding(.top, store.preferences.showLagMeters ? 2 : 8)
             }
         }
-        .background(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.5 : 0.72))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onChange(of: store.selectedBuffer?.id) { _, _ in
             selectedNick = nil
+            hoveredNick = nil
         }
     }
 
@@ -208,11 +214,11 @@ struct MemberListView: View {
     private func aquaMeterBar(fraction: Double, fillColor: Color) -> some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.7 : 0.9))
+                Capsule()
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09))
 
                 if fraction > 0 {
-                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    Capsule()
                         .fill(
                             LinearGradient(
                                 colors: [fillColor.opacity(0.85), fillColor],
@@ -220,15 +226,15 @@ struct MemberListView: View {
                                 endPoint: .bottom
                             )
                         )
-                        .frame(width: max(4, geo.size.width * fraction))
+                        .frame(width: max(5, geo.size.width * fraction))
                 }
             }
             .overlay {
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .stroke(Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.18), lineWidth: 0.75)
+                Capsule()
+                    .stroke(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.12), lineWidth: 0.75)
             }
         }
-        .frame(height: 7)
+        .frame(height: 6.5)
     }
 
     @ViewBuilder
@@ -246,6 +252,7 @@ struct MemberListView: View {
     @ViewBuilder
     private func memberRow(_ member: MemberInfo) -> some View {
         let isSelected = selectedNick?.caseInsensitiveCompare(member.nick) == .orderedSame
+        let isHovered = hoveredNick?.caseInsensitiveCompare(member.nick) == .orderedSame
 
         let textColor: Color = {
             if isSelected { return .white }
@@ -285,15 +292,31 @@ struct MemberListView: View {
                     .foregroundStyle(isSelected ? .white.opacity(0.85) : Color.accentColor.opacity(0.55))
             }
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2.5)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
         .background {
             if isSelected {
-                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                    .fill(Color.accentColor)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(AquaAccent.activeTabGradient)
+            } else if isHovered {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.055))
+            }
+        }
+        .overlay {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(Color.white.opacity(colorScheme == .dark ? 0.22 : 0.34), lineWidth: 0.75)
             }
         }
         .contentShape(Rectangle())
+        .onHover { inside in
+            if inside {
+                hoveredNick = member.nick
+            } else if isHovered {
+                hoveredNick = nil
+            }
+        }
         .help(tooltipText(for: member))
         .onTapGesture(count: 2) {
             if let srvId = store.selectedServer?.config.id {

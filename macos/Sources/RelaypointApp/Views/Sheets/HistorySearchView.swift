@@ -4,6 +4,7 @@ import SwiftUI
 struct HistorySearchView: View {
     @Bindable var store: RelaypointStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     @LocalState private var query: String = ""
     @LocalState private var scopeCurrentServer: Bool = true
@@ -41,12 +42,16 @@ struct HistorySearchView: View {
                         .controlSize(.small)
                 }
 
-                Button("Search") { runSearch(immediate: true) }
-                    .liquidGlassButton(prominent: true)
-                    .controlSize(.small)
-                Button("Done") { dismiss() }
-                    .liquidGlassButton()
-                    .controlSize(.small)
+                LiquidGlassCluster(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button("Search") { runSearch(immediate: true) }
+                            .liquidGlassButton(prominent: true)
+                            .controlSize(.small)
+                        Button("Done") { dismiss() }
+                            .liquidGlassButton()
+                            .controlSize(.small)
+                    }
+                }
             }
             .padding(14)
 
@@ -61,7 +66,9 @@ struct HistorySearchView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
 
-            Divider().opacity(0.45)
+            Rectangle()
+                .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                .frame(height: 0.75)
 
             if hits.isEmpty {
                 ContentUnavailableView(
@@ -96,6 +103,7 @@ struct HistorySearchView: View {
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
+                .liquidSoftScrollEdges([.top, .bottom])
             }
         }
         .frame(width: 640, height: 480)

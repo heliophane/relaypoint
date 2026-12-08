@@ -13,13 +13,13 @@ use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
 use crate::connection::{
-    spawn_server_connection, ConnectionControl, DbWriteOp, EngineSink, ResolvedSecrets,
-    ServerRuntime, STATUS_BUFFER,
+    emit_phase_locked, mark_channels_unjoined, spawn_server_connection, ConnectionControl,
+    DbWriteOp, EngineSink, ResolvedSecrets, ServerRuntime, STATUS_BUFFER,
 };
 use crate::models::{
-    BufferHistoryPage, BufferHistoryQuery, BufferKind, ChatMessage, DispatchResult, EngineCommand,
-    EngineConfig, EngineEvent, EngineSnapshot, MessageKind, RawIrcEntry, ReactionSummary,
-    ServerConfig, ServerInspectorSnapshot,
+    BufferHistoryPage, BufferHistoryQuery, BufferKind, ChatMessage, ConnectionPhase,
+    DispatchResult, EngineCommand, EngineConfig, EngineEvent, EngineSnapshot, MessageKind,
+    RawIrcEntry, ReactionSummary, ServerConfig, ServerInspectorSnapshot,
 };
 
 pub type WakeCallbackFn = unsafe extern "C" fn(*mut std::ffi::c_void);
@@ -600,8 +600,19 @@ impl RelaypointEngine {
                 if let Some(arc) = self.get_server(&id) {
                     let snap = {
                         let mut rt = arc.lock().unwrap();
-                        rt.config = normalized;
+                        rt.config = normalized.clone();
                         rt.secret_backend = backend;
+                        if let Ok(mut tls) = rt.tls.lock() {
+                            tls.enabled = normalized.use_tls && !normalized.is_mock;
+                            tls.pinned_fingerprint = normalized.cert_fingerprint_sha256.clone();
+                            tls.client_cert_loaded = normalized
+                                .client_cert_path
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty());
+                            if normalized.is_mock {
+                                tls.note = Some("In-process Loopback DuplexStream".to_string());
+                            }
+                        }
                         rt.to_snapshot()
                     };
                     self.shared.emit(EngineEvent::ServerUpdated { server: snap });
@@ -776,31 +787,89 @@ impl RelaypointEngine {
                 buffer_name,
                 reason,
             } => {
-                let is_channel = self
-                    .get_server(&server_id)
-                    .map(|arc| arc.lock().unwrap().isupport.is_channel(&buffer_name))
-                    .unwrap_or(false);
-                if is_channel {
-                    self.send_ctrl(
-                        &server_id,
-                        ConnectionControl::SendMessage(IrcMessage::part(buffer_name, reason)),
-                    )
-                } else if let Some(arc) = self.get_server(&server_id) {
-                    let mut rt = arc.lock().unwrap();
-                    if !buffer_name.eq_ignore_ascii_case(STATUS_BUFFER) {
-                        rt.buffers.remove(&buffer_name);
-                    }
-                    DispatchResult {
-                        ok: true,
-                        error: None,
+                if buffer_name.eq_ignore_ascii_case(STATUS_BUFFER) {
+                    return DispatchResult {
+                        ok: false,
+                        error: Some("Cannot close server status buffer".into()),
                         server_id: Some(server_id),
-                    }
-                } else {
-                    DispatchResult {
+                    };
+                }
+                let Some(arc) = self.get_server(&server_id) else {
+                    return DispatchResult {
                         ok: false,
                         error: Some("Unknown server".into()),
                         server_id: Some(server_id),
+                    };
+                };
+
+                let (canonical_name, is_channel, was_joined, latest_ts, removed, conn_tx) = {
+                    let mut rt = arc.lock().unwrap();
+                    let (canonical_name, is_channel, was_joined, latest_ts) =
+                        if let Some(b) = rt.find_buffer_mut(&buffer_name) {
+                            let latest_ts = b
+                                .messages
+                                .back()
+                                .map(|m| m.timestamp_ms)
+                                .unwrap_or_else(|| Utc::now().timestamp_millis());
+                            (
+                                b.name.clone(),
+                                b.kind == BufferKind::Channel,
+                                b.joined,
+                                latest_ts,
+                            )
+                        } else {
+                            (
+                                buffer_name.clone(),
+                                rt.isupport.is_channel(&buffer_name),
+                                false,
+                                Utc::now().timestamp_millis(),
+                            )
+                        };
+                    let removed = rt.remove_buffer(&canonical_name).is_some();
+                    let conn_tx = rt.conn_tx.clone();
+                    (
+                        canonical_name,
+                        is_channel,
+                        was_joined,
+                        latest_ts,
+                        removed,
+                        conn_tx,
+                    )
+                };
+
+                if is_channel && was_joined {
+                    if let Some(tx) = conn_tx {
+                        let _ = tx.send(ConnectionControl::SendMessage(IrcMessage::part(
+                            canonical_name.clone(),
+                            reason,
+                        )));
                     }
+                }
+
+                {
+                    let mut active = self.shared.client_active_buffers.write().unwrap();
+                    active.retain(|_, (srv, buf)| {
+                        !(srv == &server_id && buf.eq_ignore_ascii_case(&canonical_name))
+                    });
+                }
+                self.shared.recompute_active_buffers();
+
+                if removed {
+                    self.shared.write_db(DbWriteOp::MarkRead {
+                        server_id: server_id.clone(),
+                        buffer_name: canonical_name.clone(),
+                        last_read_ts: latest_ts,
+                    });
+                    self.shared.emit(EngineEvent::BufferRemoved {
+                        server_id: server_id.clone(),
+                        buffer_name: canonical_name,
+                    });
+                }
+
+                DispatchResult {
+                    ok: true,
+                    error: None,
+                    server_id: Some(server_id),
                 }
             }
             EngineCommand::OpenDirectMessage { server_id, nick } => {
@@ -942,16 +1011,26 @@ impl RelaypointEngine {
             .ok_or_else(|| format!("Unknown server '{server_id}'"))?;
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let generation = {
+        let sink: Arc<dyn EngineSink> = self.shared.clone();
+        let (generation, old_tx) = {
             let mut rt = arc.lock().unwrap();
             rt.connection_gen += 1;
             rt.user_disconnected = false;
+            let old_tx = rt.conn_tx.take();
             rt.conn_tx = Some(tx);
-            rt.connection_gen
+            rt.phase = ConnectionPhase::Connecting;
+            rt.reconnect.last_error = None;
+            rt.reconnect.next_retry_at_ms = None;
+            emit_phase_locked(&rt, &sink);
+            (rt.connection_gen, old_tx)
         };
 
+        if let Some(prev) = old_tx {
+            let _ = prev.send(ConnectionControl::Disconnect(Some("Reconnecting".into())));
+        }
+
         let _guard = self.runtime.enter();
-        spawn_server_connection(arc, self.shared.clone(), rx, generation);
+        spawn_server_connection(arc, sink, rx, generation);
         Ok(())
     }
 
@@ -959,12 +1038,21 @@ impl RelaypointEngine {
         let arc = self
             .get_server(server_id)
             .ok_or_else(|| format!("Unknown server '{server_id}'"))?;
-        let tx = {
+        let sink: Arc<dyn EngineSink> = self.shared.clone();
+        let old_tx = {
             let mut rt = arc.lock().unwrap();
+            rt.connection_gen += 1;
             rt.user_disconnected = true;
-            rt.conn_tx.clone()
+            let old_tx = rt.conn_tx.take();
+            rt.mock_tx = None;
+            rt.phase = ConnectionPhase::Disconnected;
+            rt.reconnect.next_retry_at_ms = None;
+            rt.reconnect.attempt = 0;
+            mark_channels_unjoined(&mut rt);
+            emit_phase_locked(&rt, &sink);
+            old_tx
         };
-        if let Some(tx) = tx {
+        if let Some(tx) = old_tx {
             let _ = tx.send(ConnectionControl::Disconnect(reason));
         }
         Ok(())

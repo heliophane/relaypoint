@@ -1266,6 +1266,16 @@ fn apply_event_to_cache(inner: &RemoteClientInner, event: &EngineEvent) {
                 }
             }
         }
+        EngineEvent::BufferRemoved {
+            server_id,
+            buffer_name,
+        } => {
+            let mut snap = inner.cached_snapshot.write().unwrap();
+            if let Some(srv) = snap.servers.iter_mut().find(|s| s.config.id == *server_id) {
+                srv.buffers
+                    .retain(|b| !b.name.eq_ignore_ascii_case(buffer_name));
+            }
+        }
         EngineEvent::MessageReceived {
             server_id,
             buffer_name,

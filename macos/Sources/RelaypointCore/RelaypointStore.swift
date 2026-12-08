@@ -120,6 +120,22 @@ public enum AquaColorPalette: String, CaseIterable, Identifiable, Codable, Senda
     }
 }
 
+public enum WindowGlassStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case liquidGlass
+    case translucent
+    case solid
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .liquidGlass: return "Liquid Glass"
+        case .translucent: return "Clear Glass"
+        case .solid: return "Solid"
+        }
+    }
+}
+
 public enum PreferencesPane: String, CaseIterable, Identifiable, Sendable {
     case textBox
     case inputBox
@@ -181,6 +197,7 @@ public struct UserPreferences: Codable, Sendable, Equatable {
     public var showTabUnreadCounts: Bool = true
     public var showModeBar: Bool = true
     public var colorPalette: AquaColorPalette = .xchatAqua
+    public var glassStyle: WindowGlassStyle = .liquidGlass
     public var fontSize: Double = 12.0
     public var showTimestamps: Bool = true
     public var coloredNicks: Bool = true
@@ -216,6 +233,7 @@ public struct UserPreferences: Codable, Sendable, Equatable {
         showTabUnreadCounts: Bool = true,
         showModeBar: Bool = true,
         colorPalette: AquaColorPalette = .xchatAqua,
+        glassStyle: WindowGlassStyle = .liquidGlass,
         fontSize: Double = 12.0,
         showTimestamps: Bool = true,
         coloredNicks: Bool = true,
@@ -250,6 +268,7 @@ public struct UserPreferences: Codable, Sendable, Equatable {
         self.showTabUnreadCounts = showTabUnreadCounts
         self.showModeBar = showModeBar
         self.colorPalette = colorPalette
+        self.glassStyle = glassStyle
         self.fontSize = fontSize
         self.showTimestamps = showTimestamps
         self.coloredNicks = coloredNicks
@@ -276,7 +295,7 @@ public struct UserPreferences: Codable, Sendable, Equatable {
         case theme, compactTypography, timestampStyle, showJoinPartQuit
         case enableNotifications, fontStyle, highlightKeywords
         case channelSwitcherStyle, tabBarPosition, showTabCloseButtons, showTabUnreadCounts
-        case showModeBar, colorPalette, fontSize, showTimestamps, coloredNicks
+        case showModeBar, colorPalette, glassStyle, fontSize, showTimestamps, coloredNicks
         case indentNicks, showSeparatorLine, showUnreadMarker, nickColumnWidth
         case inputUsesTranscriptFont, showInputHistoryMenu, showInputNickButton, nickCompletionSuffix
         case showUserlistOrbs, showUserlistPrefixes, colorizeUserlistNicks, showUserlistButtons, showLagMeters
@@ -299,6 +318,7 @@ public struct UserPreferences: Codable, Sendable, Equatable {
         self.showTabUnreadCounts = try c.decodeIfPresent(Bool.self, forKey: .showTabUnreadCounts) ?? true
         self.showModeBar = try c.decodeIfPresent(Bool.self, forKey: .showModeBar) ?? true
         self.colorPalette = try c.decodeIfPresent(AquaColorPalette.self, forKey: .colorPalette) ?? .xchatAqua
+        self.glassStyle = try c.decodeIfPresent(WindowGlassStyle.self, forKey: .glassStyle) ?? .liquidGlass
         self.fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 12.0
         self.showTimestamps = try c.decodeIfPresent(Bool.self, forKey: .showTimestamps) ?? true
         self.coloredNicks = try c.decodeIfPresent(Bool.self, forKey: .coloredNicks) ?? true
@@ -370,7 +390,14 @@ public final class RelaypointStore {
 
     public var replyTargetMessage: ChatMessage?
     public var commandHistory: [String] = []
-    public var lastBannerError: String?
+    public var lastBannerError: String? {
+        didSet {
+            if lastBannerError == nil {
+                lastBannerErrorServerId = nil
+            }
+        }
+    }
+    public private(set) var lastBannerErrorServerId: String? = nil
     public var lastBurstTelemetry: String?
     public var coreVersion: String
 
@@ -583,18 +610,45 @@ public final class RelaypointStore {
               buf.kind != .serverConsole
         else { return }
 
+        removeLocalBuffer(serverId: serverId, bufferName: bufferName)
+        partBuffer(serverId: serverId, bufferName: bufferName)
+    }
+
+    private func removeLocalBuffer(serverId: String, bufferName: String) {
+        guard let sIdx = servers.firstIndex(where: { $0.config.id == serverId }),
+              let buf = servers[sIdx].buffers.first(where: { $0.name.caseInsensitiveCompare(bufferName) == .orderedSame }),
+              buf.kind != .serverConsole
+        else { return }
+
         let tabs = openTabs
-        let closingWasSelected = selectedServer?.config.id == serverId
-            && selectedBuffer?.name.caseInsensitiveCompare(bufferName) == .orderedSame
+        let closingWasSelected = selectedServerId == serverId
+            && selectedBufferName?.caseInsensitiveCompare(bufferName) == .orderedSame
+        var fallbackTab: TabDescriptor? = nil
         if closingWasSelected,
            let idx = tabs.firstIndex(where: { $0.serverId == serverId && $0.bufferName.caseInsensitiveCompare(bufferName) == .orderedSame }),
            tabs.count > 1
         {
             let fallbackIdx = idx + 1 < tabs.count ? idx + 1 : idx - 1
-            let nextTab = tabs[fallbackIdx]
-            selectBuffer(serverId: nextTab.serverId, bufferName: nextTab.bufferName)
+            fallbackTab = tabs[fallbackIdx]
         }
-        partBuffer(serverId: serverId, bufferName: bufferName)
+
+        servers[sIdx].buffers.removeAll {
+            $0.kind != .serverConsole && $0.name.caseInsensitiveCompare(bufferName) == .orderedSame
+        }
+        let mapKey = bufferMapKey(serverId: serverId, bufferName: bufferName)
+        buffersWithLoadedHistory.remove(mapKey)
+        lastReadMessageIdByBuffer.removeValue(forKey: mapKey)
+
+        if closingWasSelected {
+            if let nextTab = fallbackTab {
+                selectBuffer(serverId: nextTab.serverId, bufferName: nextTab.bufferName)
+            } else if let statusBuf = servers[sIdx].buffers.first {
+                selectBuffer(serverId: serverId, bufferName: statusBuf.name)
+            } else if let firstSrv = servers.first, let firstBuf = firstSrv.buffers.first {
+                selectBuffer(serverId: firstSrv.config.id, bufferName: firstBuf.name)
+            }
+        }
+        syncDockBadge()
     }
 
     public func unreadMarkerMessageId(for serverId: String, bufferName: String) -> String? {
@@ -712,7 +766,7 @@ public final class RelaypointStore {
             selectedServerId = targetId
             selectedBufferName = "*status"
         }
-        if connectNow {
+        if connectNow && !(isNew && config.autoConnect) {
             connectServer(targetId)
         }
     }
@@ -741,10 +795,16 @@ public final class RelaypointStore {
     }
 
     public func connectServer(_ serverId: String) {
+        if lastBannerErrorServerId == nil || lastBannerErrorServerId == serverId {
+            lastBannerError = nil
+        }
         _ = client.dispatch(.connectServer(serverId: serverId))
     }
 
     public func disconnectServer(_ serverId: String) {
+        if lastBannerErrorServerId == serverId {
+            lastBannerError = nil
+        }
         let quitMsg = preferences.defaultQuitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         let reason = quitMsg.isEmpty ? "User disconnect" : quitMsg
         _ = client.dispatch(.disconnectServer(serverId: serverId, reason: reason))
@@ -1144,6 +1204,14 @@ public final class RelaypointStore {
                 servers[idx].phase = phase
                 servers[idx].currentNick = currentNick
                 servers[idx].isAway = isAway
+                if phase == .connected, lastBannerErrorServerId == nil || lastBannerErrorServerId == serverId {
+                    lastBannerError = nil
+                } else if phase == .disconnected || phase == .reconnecting || phase == .error {
+                    for bIdx in servers[idx].buffers.indices where servers[idx].buffers[bIdx].kind == .channel {
+                        servers[idx].buffers[bIdx].joined = false
+                        servers[idx].buffers[bIdx].members = []
+                    }
+                }
                 if prevPhase == .connected && (phase == .error || phase == .reconnecting),
                    preferences.enableNotifications
                 {
@@ -1178,6 +1246,9 @@ public final class RelaypointStore {
             {
                 selectBuffer(serverId: serverId, bufferName: buffer.name)
             }
+
+        case .bufferRemoved(let serverId, let bufferName):
+            removeLocalBuffer(serverId: serverId, bufferName: bufferName)
 
         case .messageReceived(let serverId, let bufferName, let message):
             if message.content.contains("[Burst #") {
@@ -1295,6 +1366,12 @@ public final class RelaypointStore {
                 servers.append(server)
             }
             inspectorsByServer[server.config.id] = server.inspector
+            if selectedServerId == server.config.id {
+                let hasCurrent = selectedBufferName.flatMap { name in
+                    server.buffers.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame })?.name
+                }
+                selectedBufferName = hasCurrent ?? server.buffers.first?.name ?? "*status"
+            }
 
         case .serverUpdated(let server):
             if let sIdx = servers.firstIndex(where: { $0.config.id == server.config.id }) {
@@ -1313,7 +1390,8 @@ public final class RelaypointStore {
                 selectedBufferName = servers.first?.buffers.first?.name
             }
 
-        case .errorBanner(_, let message):
+        case .errorBanner(let serverId, let message):
+            lastBannerErrorServerId = serverId
             lastBannerError = message
 
         case .sessionHydrated(let snapshot):

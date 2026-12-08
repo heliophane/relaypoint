@@ -9,6 +9,7 @@ struct ChannelTabBar: View {
     let onOpenQuickSwitcher: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @LocalState private var hoveredTabId: String? = nil
     @LocalState private var hoveredCloseTabId: String? = nil
     @LocalState private var joinPromptServerId: String? = nil
@@ -20,7 +21,9 @@ struct ChannelTabBar: View {
 
         VStack(spacing: 0) {
             if position == .bottom {
-                Divider()
+                Rectangle()
+                    .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                    .frame(height: 0.75)
             }
 
             HStack(spacing: 0) {
@@ -29,30 +32,33 @@ struct ChannelTabBar: View {
                         ForEach(Array(tabs.enumerated()), id: \.element.id) { idx, tab in
                             if idx > 0 && tab.isFirstInServerGroup {
                                 Rectangle()
-                                    .fill(Color(nsColor: .separatorColor))
+                                    .fill(Color.primary.opacity(0.14))
                                     .frame(width: 1, height: 15)
                                     .padding(.horizontal, 4)
                             }
                             tabPill(tab, showServerHint: duplicateTitles.contains(tab.displayTitle.lowercased()))
                         }
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
                 }
                 .liquidSoftScrollEdges([.leading, .trailing])
 
-                Divider()
-                    .frame(height: 16)
+                Rectangle()
+                    .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                    .frame(width: 0.75, height: 15)
                     .padding(.horizontal, 4)
 
                 trailingMenuCluster
                     .padding(.trailing, 8)
             }
-            .frame(height: 33)
-            .background(.bar)
+            .frame(height: 34)
+            .background(tabStripBackground)
 
             if position == .top {
-                Divider()
+                Rectangle()
+                    .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                    .frame(height: 0.75)
             }
         }
         .alert("Join Channel", isPresented: Binding(
@@ -86,14 +92,14 @@ struct ChannelTabBar: View {
             return .primary
         }()
 
-        HStack(spacing: 5) {
+        HStack(spacing: 0) {
             if store.preferences.showTabCloseButtons && tab.kind != .serverConsole {
                 Button {
                     store.closeTab(serverId: tab.serverId, bufferName: tab.bufferName)
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 7.5, weight: .bold))
-                        .frame(width: 13, height: 13)
+                        .frame(width: 15, height: 15)
                         .background(
                             Circle().fill(
                                 isCloseHovered
@@ -106,85 +112,87 @@ struct ChannelTabBar: View {
                                 ? Color.white.opacity(0.88)
                                 : Color.secondary.opacity(isHovered ? 0.9 : 0.6)
                         )
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .padding(.leading, 6)
                 .onHover { inside in
                     hoveredCloseTabId = inside ? tab.id : (hoveredCloseTabId == tab.id ? nil : hoveredCloseTabId)
                 }
-                .help(tab.kind == .channel ? "Part \(tab.bufferName)" : "Close DM with \(tab.bufferName)")
+                .help(tab.kind == .channel ? "Close & Part \(tab.bufferName) (Middle-Click)" : "Close DM with \(tab.bufferName) (Middle-Click)")
             }
 
-            if tab.kind == .serverConsole {
-                AquaConnectionOrb(phase: tab.serverPhase, size: 6.5)
-            } else if tab.kind == .directMessage {
-                Image(systemName: "person.fill")
-                    .font(.system(size: 9))
-                    .foregroundStyle(tab.isSelected ? .white.opacity(0.9) : labelColor.opacity(0.8))
-            }
+            HStack(spacing: 5) {
+                if tab.kind == .serverConsole {
+                    AquaConnectionOrb(phase: tab.serverPhase, size: 6.5)
+                } else if tab.kind == .directMessage {
+                    Image(systemName: "person.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(tab.isSelected ? .white.opacity(0.9) : labelColor.opacity(0.8))
+                }
 
-            Text(tab.displayTitle)
-                .font(.system(size: 11.5, weight: tab.isSelected || tab.mentionCount > 0 ? .semibold : (tab.unreadCount > 0 ? .medium : .regular)))
-                .foregroundStyle(labelColor)
-                .lineLimit(1)
-
-            if showServerHint && tab.kind != .serverConsole {
-                Text(tab.serverName)
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(tab.isSelected ? Color.white.opacity(0.76) : Color.secondary.opacity(0.75))
+                Text(tab.displayTitle)
+                    .font(.system(size: 11.5, weight: tab.isSelected || tab.mentionCount > 0 ? .semibold : (tab.unreadCount > 0 ? .medium : .regular)))
+                    .foregroundStyle(labelColor)
                     .lineLimit(1)
-            }
 
-            if store.preferences.showTabUnreadCounts && !tab.isSelected {
-                if tab.mentionCount > 0 {
-                    Text("\(tab.mentionCount)")
-                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 0.5)
-                        .background(AquaAccent.mentionColor(colorScheme), in: Capsule())
-                        .foregroundStyle(.white)
-                        .fixedSize(horizontal: true, vertical: false)
-                } else if tab.unreadCount > 0 {
-                    Text("\(tab.unreadCount)")
-                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 0.5)
-                        .background(AquaAccent.unreadDataColor(colorScheme).opacity(0.16), in: Capsule())
-                        .foregroundStyle(AquaAccent.unreadDataColor(colorScheme))
-                        .fixedSize(horizontal: true, vertical: false)
+                if showServerHint && tab.kind != .serverConsole {
+                    Text(tab.serverName)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(tab.isSelected ? Color.white.opacity(0.76) : Color.secondary.opacity(0.75))
+                        .lineLimit(1)
+                }
+
+                if store.preferences.showTabUnreadCounts && !tab.isSelected {
+                    if tab.mentionCount > 0 {
+                        Text("\(tab.mentionCount)")
+                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 0.5)
+                            .background(AquaAccent.mentionColor(colorScheme), in: Capsule())
+                            .foregroundStyle(.white)
+                            .fixedSize(horizontal: true, vertical: false)
+                    } else if tab.unreadCount > 0 {
+                        Text("\(tab.unreadCount)")
+                            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 0.5)
+                            .background(AquaAccent.unreadDataColor(colorScheme).opacity(0.16), in: Capsule())
+                            .foregroundStyle(AquaAccent.unreadDataColor(colorScheme))
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
             }
+            .padding(.leading, (store.preferences.showTabCloseButtons && tab.kind != .serverConsole) ? 4 : 9)
+            .padding(.trailing, 9)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                store.selectBuffer(serverId: tab.serverId, bufferName: tab.bufferName)
+            }
         }
-        .padding(.horizontal, 8)
-        .frame(height: 23)
+        .frame(height: 25)
         .background {
             if tab.isSelected {
-                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(AquaAccent.activeTabGradient)
-                    .shadow(color: Color.accentColor.opacity(colorScheme == .dark ? 0.35 : 0.22), radius: 2, y: 0.5)
-            } else {
-                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                    .fill(
-                        isHovered
-                            ? Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.07)
-                            : Color.primary.opacity(colorScheme == .dark ? 0.045 : 0.03)
-                    )
+                    .shadow(color: Color.accentColor.opacity(colorScheme == .dark ? 0.32 : 0.20), radius: 3, y: 1)
+            } else if isHovered {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.065))
             }
         }
         .overlay {
-            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                .stroke(
-                    tab.isSelected
-                        ? Color.white.opacity(colorScheme == .dark ? 0.22 : 0.32)
-                        : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.12),
-                    lineWidth: 0.75
-                )
+            if tab.isSelected {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(Color.white.opacity(colorScheme == .dark ? 0.24 : 0.36), lineWidth: 0.75)
+            }
         }
-        .contentShape(Rectangle())
         .onHover { inside in
             hoveredTabId = inside ? tab.id : (hoveredTabId == tab.id ? nil : hoveredTabId)
         }
-        .onTapGesture {
-            store.selectBuffer(serverId: tab.serverId, bufferName: tab.bufferName)
+        .onMiddleClick(enabled: tab.kind != .serverConsole) {
+            store.closeTab(serverId: tab.serverId, bufferName: tab.bufferName)
         }
         .help("\(tab.bufferName) · \(tab.serverName)")
         .contextMenu {
@@ -202,7 +210,8 @@ struct ChannelTabBar: View {
             }
             Divider()
             if let srv = store.servers.first(where: { $0.config.id == tab.serverId }) {
-                if srv.phase == .connected {
+                switch srv.phase {
+                case .connected:
                     Button("Join Channel…") {
                         joinChannelInput = "#"
                         joinPromptServerId = srv.config.id
@@ -210,7 +219,18 @@ struct ChannelTabBar: View {
                     Button("Disconnect \(srv.config.name)") {
                         store.disconnectServer(srv.config.id)
                     }
-                } else {
+                case .connecting, .registering:
+                    Button("Cancel Connection") {
+                        store.disconnectServer(srv.config.id)
+                    }
+                case .reconnecting:
+                    Button("Reconnect \(srv.config.name) Now") {
+                        store.connectServer(srv.config.id)
+                    }
+                    Button("Cancel Reconnect") {
+                        store.disconnectServer(srv.config.id)
+                    }
+                case .disconnected, .error:
                     Button("Connect \(srv.config.name)") {
                         store.connectServer(srv.config.id)
                     }
@@ -286,6 +306,13 @@ struct ChannelTabBar: View {
             .fixedSize()
             .help("Join Channel, Switch Network, or Add Server")
         }
+    }
+
+    private var tabStripBackground: Color {
+        if reduceTransparency || store.preferences.glassStyle == .solid {
+            return Color(nsColor: .controlBackgroundColor)
+        }
+        return Color.primary.opacity(colorScheme == .dark ? 0.04 : 0.025)
     }
 
     private func duplicateBufferTitles(in tabs: [TabDescriptor]) -> Set<String> {

@@ -9,6 +9,7 @@ struct SettingsView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @LocalState private var draftPrefs: UserPreferences = UserPreferences()
     @LocalState private var draftMemberListVisible: Bool = true
@@ -36,22 +37,25 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 0) {
+            HStack(spacing: 12) {
                 outlineSidebar
                     .frame(width: 186)
-
-                Divider()
 
                 detailContainer
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
 
-            Divider()
+            Rectangle()
+                .fill(GlassSurfacePalette.panelSubtleDivider(colorScheme))
+                .frame(height: 0.75)
 
             footerBar
         }
         .frame(width: 740, height: 550)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .liquidWindowBackground(draftPrefs.glassStyle, reduceTransparency: reduceTransparency)
         .onAppear(perform: loadFromStore)
     }
 
@@ -104,10 +108,10 @@ struct SettingsView: View {
                                 }
                                 .padding(.leading, 24)
                                 .padding(.trailing, 8)
-                                .padding(.vertical, 4)
+                                .padding(.vertical, 4.5)
                                 .background {
                                     if selected {
-                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                                             .fill(AquaAccent.activeTabGradient)
                                     }
                                 }
@@ -118,23 +122,28 @@ struct SettingsView: View {
                     }
                 }
             }
-            .padding(6)
+            .padding(8)
         }
-        .background(Color(nsColor: .textBackgroundColor))
-        .overlay {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.18), lineWidth: 1)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .padding(.leading, 14)
-        .padding(.vertical, 14)
-        .padding(.trailing, 10)
+        .scrollContentBackground(.hidden)
+        .liquidSoftScrollEdges([.top, .bottom])
+        .liquidGlassPanel(
+            cornerRadius: 14,
+            glassStyle: draftPrefs.glassStyle,
+            reduceTransparency: reduceTransparency
+        )
     }
 
     // MARK: - Right Detail Pane
 
     @ViewBuilder
     private var detailContainer: some View {
+        let cardFill = GlassSurfacePalette.insetCardFill(
+            colorScheme: colorScheme,
+            glassStyle: draftPrefs.glassStyle,
+            reduceTransparency: reduceTransparency
+        )
+        let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(store.selectedPreferencesPane.title)
@@ -154,19 +163,15 @@ struct SettingsView: View {
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .background(
-                Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.45 : 0.65),
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
+            .scrollContentBackground(.hidden)
+            .liquidSoftScrollEdges([.top, .bottom])
+            .background(cardFill, in: cardShape)
+            .clipShape(cardShape)
             .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.14), lineWidth: 1)
+                cardShape
+                    .stroke(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.10), lineWidth: 0.75)
             }
         }
-        .padding(.top, 14)
-        .padding(.trailing, 14)
-        .padding(.bottom, 14)
-        .padding(.leading, 6)
     }
 
     @ViewBuilder
@@ -328,6 +333,20 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .frame(maxWidth: 320)
 
+            VStack(alignment: .leading, spacing: 5) {
+                Picker("Window Material:", selection: $draftPrefs.glassStyle) {
+                    ForEach(WindowGlassStyle.allCases) { style in
+                        Text(style.label).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 360)
+
+                Text("Liquid Glass and Clear Glass adapt to macOS wallpaper translucency and respect Reduce Transparency.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Picker("Transcript Event Palette:", selection: $draftPrefs.colorPalette) {
                 ForEach(AquaColorPalette.allCases) { pal in
                     Text(pal.label).tag(pal)
@@ -393,10 +412,17 @@ struct SettingsView: View {
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .background(
+            GlassSurfacePalette.insetCardFill(
+                colorScheme: colorScheme,
+                glassStyle: draftPrefs.glassStyle,
+                reduceTransparency: reduceTransparency
+            ),
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
         .overlay {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(Color.primary.opacity(0.16), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.11), lineWidth: 0.75)
         }
     }
 
@@ -502,7 +528,7 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(Color(nsColor: .controlBackgroundColor))
+                .background(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04))
 
                 Divider()
 
@@ -544,11 +570,17 @@ struct SettingsView: View {
                     Divider()
                 }
             }
-            .background(Color(nsColor: .textBackgroundColor))
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .background(
+                GlassSurfacePalette.insetCardFill(
+                    colorScheme: colorScheme,
+                    glassStyle: draftPrefs.glassStyle,
+                    reduceTransparency: reduceTransparency
+                )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(Color.primary.opacity(0.18), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.12), lineWidth: 0.75)
             }
             .disabled(!draftPrefs.enableNotifications)
             .opacity(draftPrefs.enableNotifications ? 1.0 : 0.55)
@@ -598,10 +630,17 @@ struct SettingsView: View {
                     .textSelection(.enabled)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .background(
+                        GlassSurfacePalette.insetCardFill(
+                            colorScheme: colorScheme,
+                            glassStyle: draftPrefs.glassStyle,
+                            reduceTransparency: reduceTransparency
+                        ),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
                     .overlay {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(Color.primary.opacity(0.16), lineWidth: 0.75)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.11), lineWidth: 0.75)
                     }
 
                 HStack(spacing: 8) {
@@ -684,11 +723,17 @@ struct SettingsView: View {
                     }
                 }
             }
-            .background(Color(nsColor: .textBackgroundColor))
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .background(
+                GlassSurfacePalette.insetCardFill(
+                    colorScheme: colorScheme,
+                    glassStyle: draftPrefs.glassStyle,
+                    reduceTransparency: reduceTransparency
+                )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(Color.primary.opacity(0.18), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.12), lineWidth: 0.75)
             }
         }
     }
@@ -863,37 +908,38 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var footerBar: some View {
-        HStack(spacing: 8) {
-            Button("Reset Defaults") {
-                draftPrefs = UserPreferences()
-                draftMemberListVisible = true
-                highlightKeywordsText = ""
-            }
-            .buttonStyle(AquaBevelButtonStyle())
+        LiquidGlassCluster(spacing: 8) {
+            HStack(spacing: 8) {
+                Button("Reset Defaults") {
+                    draftPrefs = UserPreferences()
+                    draftMemberListVisible = true
+                    highlightKeywordsText = ""
+                }
+                .liquidGlassButton()
 
-            Spacer()
+                Spacer()
 
-            Button("Apply") {
-                commitDraftPreferences()
-            }
-            .buttonStyle(AquaBevelButtonStyle())
+                Button("Apply") {
+                    commitDraftPreferences()
+                }
+                .liquidGlassButton()
 
-            Button("Cancel") {
-                dismiss()
-            }
-            .buttonStyle(AquaBevelButtonStyle())
-            .keyboardShortcut(.cancelAction)
+                Button("Cancel") {
+                    dismiss()
+                }
+                .liquidGlassButton()
+                .keyboardShortcut(.cancelAction)
 
-            Button("OK") {
-                commitDraftPreferences()
-                dismiss()
+                Button("OK") {
+                    commitDraftPreferences()
+                    dismiss()
+                }
+                .liquidGlassButton(prominent: true)
+                .keyboardShortcut(.defaultAction)
             }
-            .liquidGlassButton(prominent: true)
-            .keyboardShortcut(.defaultAction)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(.bar)
     }
 
     // MARK: - Actions & Sync

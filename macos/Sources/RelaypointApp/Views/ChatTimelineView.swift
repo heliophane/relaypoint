@@ -9,11 +9,15 @@ private extension NSAttributedString.Key {
 
 struct ChatTimelineView: View {
     @Bindable var store: RelaypointStore
+    var topContentInset: CGFloat = 0
+    var bottomContentInset: CGFloat = 0
     var onOpenSettings: () -> Void = {}
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @LocalState private var isAtBottom: Bool = true
     @LocalState private var scrollToBottomTrigger: Int = 0
+    @LocalState private var topOverlayHeight: CGFloat = 0
 
     var body: some View {
         let buffer = store.selectedBuffer
@@ -25,83 +29,7 @@ struct ChatTimelineView: View {
                 : nil
         }
 
-        VStack(spacing: 0) {
-            if store.sessionMode == .remote, let status = store.remoteStatus, status.state != .connected {
-                HStack(spacing: 8) {
-                    Image(systemName: status.state == .authFailed || status.state == .error ? "exclamationmark.octagon.fill" : "antenna.radiowaves.left.and.right")
-                        .foregroundStyle(status.state == .authFailed || status.state == .error ? .red : .orange)
-                    Text(status.lastError ?? "Remote daemon: \(status.state.label)")
-                        .font(.caption)
-                        .lineLimit(2)
-                    Spacer()
-                    if status.state == .authFailed || status.state == .error {
-                        Button("Settings…") { onOpenSettings() }
-                            .liquidGlassButton()
-                            .controlSize(.mini)
-                            .fixedSize(horizontal: true, vertical: false)
-                    } else {
-                        Button("Reconnect") { store.reconnectRemote() }
-                            .liquidGlassButton()
-                            .controlSize(.mini)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .liquidGlassRounded(.regular, tint: status.state == .authFailed || status.state == .error ? .red : .orange, cornerRadius: 10)
-                .padding(.horizontal, 12)
-                .padding(.top, 6)
-            }
-
-            if let err = store.lastBannerError {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text(err)
-                        .font(.caption)
-                        .lineLimit(2)
-                    Spacer()
-                    Button("Dismiss") { store.lastBannerError = nil }
-                        .liquidGlassButton()
-                        .controlSize(.mini)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .liquidGlassRounded(.regular, tint: .orange, cornerRadius: 10)
-                .padding(.horizontal, 12)
-                .padding(.top, 6)
-            }
-
-            if let buffer, buffer.hasMoreHistory {
-                HStack(spacing: 8) {
-                    Spacer()
-                    Button {
-                        Task {
-                            await store.loadOlderHistory(serverId: buffer.serverId, bufferName: buffer.name)
-                        }
-                    } label: {
-                        if store.isLoadingOlderHistory {
-                            HStack(spacing: 6) {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                Text("Loading older messages…")
-                            }
-                        } else {
-                            Label("Load older messages", systemImage: "clock.arrow.circlepath")
-                        }
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .disabled(store.isLoadingOlderHistory)
-                    Spacer()
-                }
-                .padding(.vertical, 4)
-                .background(.bar.opacity(0.6))
-                Divider().opacity(0.35)
-            }
-
+        ZStack {
             IrcTranscriptView(
                 bufferKey: bufferKey,
                 messages: messages,
@@ -109,6 +37,8 @@ struct ChatTimelineView: View {
                 prefs: store.preferences,
                 unreadMarkerMessageId: unreadMarkerId,
                 scrollToBottomTrigger: scrollToBottomTrigger,
+                topContentInset: topContentInset + topOverlayHeight,
+                bottomContentInset: bottomContentInset,
                 isAtBottom: $isAtBottom,
                 onReply: { msg in
                     store.replyTargetMessage = msg
@@ -126,23 +56,125 @@ struct ChatTimelineView: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .liquidSoftScrollEdges([.top, .bottom])
-            .overlay(alignment: .bottomTrailing) {
-                if !isAtBottom && !messages.isEmpty {
-                    Button {
-                        isAtBottom = true
-                        scrollToBottomTrigger &+= 1
-                    } label: {
-                        Label("Latest", systemImage: "arrow.down")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+        }
+        .overlay(alignment: .top) {
+            VStack(spacing: 6) {
+                if store.sessionMode == .remote, let status = store.remoteStatus, status.state != .connected {
+                    HStack(spacing: 8) {
+                        Image(systemName: status.state == .authFailed || status.state == .error ? "exclamationmark.octagon.fill" : "antenna.radiowaves.left.and.right")
+                            .foregroundStyle(status.state == .authFailed || status.state == .error ? .red : .orange)
+                        Text(status.lastError ?? "Remote daemon: \(status.state.label)")
+                            .font(.caption)
+                            .lineLimit(2)
+                        Spacer()
+                        if status.state == .authFailed || status.state == .error {
+                            Button("Settings…") { onOpenSettings() }
+                                .liquidGlassButton()
+                                .controlSize(.mini)
+                                .fixedSize(horizontal: true, vertical: false)
+                        } else {
+                            Button("Reconnect") { store.reconnectRemote() }
+                                .liquidGlassButton()
+                                .controlSize(.mini)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .liquidGlassBar(
+                        cornerRadius: 12,
+                        glassStyle: store.preferences.glassStyle,
+                        reduceTransparency: reduceTransparency,
+                        tint: status.state == .authFailed || status.state == .error ? .red : .orange
+                    )
+                }
+
+                if let err = store.lastBannerError,
+                   store.lastBannerErrorServerId == nil || store.lastBannerErrorServerId == store.selectedServer?.config.id
+                {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.caption)
+                            .lineLimit(2)
+                        Spacer()
+                        Button("Dismiss") { store.lastBannerError = nil }
+                            .liquidGlassButton()
+                            .controlSize(.mini)
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    .buttonStyle(.plain)
-                    .liquidGlassCapsule(interactive: true)
-                    .padding(.trailing, 16)
-                    .padding(.bottom, 10)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .liquidGlassBar(
+                        cornerRadius: 12,
+                        glassStyle: store.preferences.glassStyle,
+                        reduceTransparency: reduceTransparency,
+                        tint: .orange
+                    )
                 }
+
+                if let buffer, buffer.hasMoreHistory {
+                    Button {
+                        Task {
+                            await store.loadOlderHistory(serverId: buffer.serverId, bufferName: buffer.name)
+                        }
+                    } label: {
+                        Group {
+                            if store.isLoadingOlderHistory {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                    Text("Loading older messages…")
+                                }
+                            } else {
+                                Label("Load older messages", systemImage: "clock.arrow.circlepath")
+                            }
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsuleAware(
+                        glassStyle: store.preferences.glassStyle,
+                        reduceTransparency: reduceTransparency,
+                        interactive: true
+                    )
+                    .disabled(store.isLoadingOlderHistory)
+                }
+            }
+            .padding(.horizontal, 12)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                let padded = newHeight > 1 ? newHeight + 8 : 0
+                if abs(topOverlayHeight - padded) > 0.5 {
+                    topOverlayHeight = padded
+                }
+            }
+            .padding(.top, topContentInset + 6)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if !isAtBottom && !messages.isEmpty {
+                Button {
+                    isAtBottom = true
+                    scrollToBottomTrigger &+= 1
+                } label: {
+                    Label("Latest", systemImage: "arrow.down")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .buttonStyle(.plain)
+                .liquidGlassCapsuleAware(
+                    glassStyle: store.preferences.glassStyle,
+                    reduceTransparency: reduceTransparency,
+                    interactive: true
+                )
+                .padding(.trailing, 16)
+                .padding(.bottom, bottomContentInset + 10)
             }
         }
     }
@@ -222,6 +254,8 @@ private struct IrcTranscriptView: NSViewRepresentable {
     let prefs: UserPreferences
     let unreadMarkerMessageId: String?
     let scrollToBottomTrigger: Int
+    let topContentInset: CGFloat
+    let bottomContentInset: CGFloat
     @Binding var isAtBottom: Bool
 
     let onReply: (ChatMessage) -> Void
@@ -239,8 +273,17 @@ private struct IrcTranscriptView: NSViewRepresentable {
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
-        scrollView.drawsBackground = true
-        scrollView.backgroundColor = .textBackgroundColor
+        scrollView.drawsBackground = false
+        scrollView.backgroundColor = .clear
+        scrollView.automaticallyAdjustsContentInsets = false
+        let initialInsets = NSEdgeInsets(
+            top: topContentInset,
+            left: 0,
+            bottom: bottomContentInset,
+            right: 0
+        )
+        scrollView.contentInsets = initialInsets
+        scrollView.scrollerInsets = initialInsets
 
         // Explicit TextKit 1 stack so layoutManager and background drawing remain predictable.
         let textStorage = NSTextStorage()
@@ -260,7 +303,7 @@ private struct IrcTranscriptView: NSViewRepresentable {
         textView.isRichText = true
         textView.allowsUndo = false
         textView.drawsBackground = true
-        textView.backgroundColor = .textBackgroundColor
+        textView.backgroundColor = .clear
         textView.usesFindBar = true
         textView.isIncrementalSearchingEnabled = true
         textView.isAutomaticLinkDetectionEnabled = false
@@ -313,6 +356,8 @@ private struct IrcTranscriptView: NSViewRepresentable {
         private var renderedFingerprints: [MessageFingerprint] = []
         private var messageLookup: [String: ChatMessage] = [:]
         private var lastScrollTrigger: Int = 0
+        private var renderedTopInset: CGFloat = -1
+        private var renderedBottomInset: CGFloat = -1
         private var contextTargetMessage: ChatMessage?
 
         nonisolated(unsafe) private var boundsObserver: NSObjectProtocol?
@@ -518,6 +563,24 @@ private struct IrcTranscriptView: NSViewRepresentable {
             let bufferChanged = renderedBufferKey != view.bufferKey
             let styleChanged = renderedStyle != style
             let newFingerprints = view.messages.map(MessageFingerprint.init)
+            let wasAtBottom = computeIsAtBottom(scrollView: scrollView, textView: textView)
+
+            var insetsChanged = false
+            if abs(renderedTopInset - view.topContentInset) > 0.5
+                || abs(renderedBottomInset - view.bottomContentInset) > 0.5
+            {
+                let insets = NSEdgeInsets(
+                    top: view.topContentInset,
+                    left: 0,
+                    bottom: view.bottomContentInset,
+                    right: 0
+                )
+                scrollView.contentInsets = insets
+                scrollView.scrollerInsets = insets
+                renderedTopInset = view.topContentInset
+                renderedBottomInset = view.bottomContentInset
+                insetsChanged = true
+            }
 
             var needsScrollToBottom = false
             if view.scrollToBottomTrigger != lastScrollTrigger {
@@ -526,14 +589,15 @@ private struct IrcTranscriptView: NSViewRepresentable {
             }
 
             if !bufferChanged && !styleChanged && newFingerprints == renderedFingerprints {
-                if needsScrollToBottom {
+                if needsScrollToBottom || (insetsChanged && wasAtBottom) {
                     scrollToBottom(scrollView: scrollView, textView: textView)
                     updateIsAtBottomBinding(true)
+                } else if insetsChanged {
+                    syncAtBottomState()
                 }
                 return
             }
 
-            let wasAtBottom = computeIsAtBottom(scrollView: scrollView, textView: textView)
             messageLookup = Dictionary(
                 view.messages.map { ($0.id, $0) },
                 uniquingKeysWith: { _, latest in latest }
@@ -642,10 +706,12 @@ private struct IrcTranscriptView: NSViewRepresentable {
             }
             let docHeight = textView.frame.height
             let clipBounds = scrollView.contentView.bounds
-            if docHeight <= clipBounds.height + 8 {
+            let insets = scrollView.contentInsets
+            let visibleHeight = max(0, clipBounds.height - insets.top - insets.bottom)
+            if docHeight <= visibleHeight + 8 {
                 return true
             }
-            return clipBounds.maxY >= docHeight - 28
+            return (clipBounds.maxY - insets.bottom) >= docHeight - 28
         }
 
         private func scrollToBottom(scrollView: NSScrollView, textView: NSTextView) {
@@ -654,7 +720,8 @@ private struct IrcTranscriptView: NSViewRepresentable {
             }
             let docHeight = textView.frame.height
             let clipHeight = scrollView.contentView.bounds.height
-            let targetY = max(0, docHeight - clipHeight)
+            let insets = scrollView.contentInsets
+            let targetY = max(-insets.top, docHeight + insets.bottom - clipHeight)
             scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
             scrollView.reflectScrolledClipView(scrollView.contentView)
         }
