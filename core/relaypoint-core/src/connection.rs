@@ -36,6 +36,7 @@ pub enum ConnectionControl {
         buffer_name: String,
         input: String,
     },
+    SetAutoAway(Option<String>),
     Disconnect(Option<String>),
 }
 
@@ -56,6 +57,16 @@ pub enum DbWriteOp {
         emoji: String,
         timestamp_ms: i64,
     },
+    MarkRead {
+        server_id: String,
+        buffer_name: String,
+        last_read_ts: i64,
+    },
+    EnsureUnreadBaseline {
+        server_id: String,
+        buffer_name: String,
+    },
+    Flush(std::sync::mpsc::SyncSender<()>),
 }
 
 /// Shared runtime callbacks provided by `engine.rs` to connection tasks.
@@ -89,6 +100,7 @@ pub struct BufferState {
     pub joined: bool,
     pub active_buffer: bool,
     pub channel_modes: BTreeSet<char>,
+    pub has_more_history: bool,
 }
 
 impl BufferState {
@@ -106,12 +118,14 @@ impl BufferState {
             joined: kind == BufferKind::ServerConsole || kind == BufferKind::DirectMessage,
             active_buffer: false,
             channel_modes: BTreeSet::new(),
+            has_more_history: false,
         }
     }
 
     pub fn push_message(&mut self, msg: ChatMessage) {
         if self.messages.len() >= MAX_MESSAGES_PER_BUFFER {
             self.messages.pop_front();
+            self.has_more_history = true;
         }
         self.messages.push_back(msg);
     }
@@ -139,6 +153,16 @@ impl BufferState {
     }
 
     pub fn to_snapshot(&self, isupport: &IsupportState) -> BufferSnapshot {
+        self.to_snapshot_bounded(isupport, usize::MAX)
+    }
+
+    pub fn to_snapshot_bounded(
+        &self,
+        isupport: &IsupportState,
+        max_messages: usize,
+    ) -> BufferSnapshot {
+        let total = self.messages.len();
+        let skip = total.saturating_sub(max_messages);
         BufferSnapshot {
             server_id: self.server_id.clone(),
             name: self.name.clone(),
@@ -148,13 +172,14 @@ impl BufferState {
             unread_count: self.unread_count,
             mention_count: self.mention_count,
             members: self.sorted_members(isupport),
-            messages: self.messages.iter().cloned().collect(),
+            messages: self.messages.iter().skip(skip).cloned().collect(),
             joined: self.joined,
             channel_modes: if self.channel_modes.is_empty() {
                 String::new()
             } else {
                 format!("+{}", self.channel_modes.iter().collect::<String>())
             },
+            has_more_history: self.has_more_history || skip > 0,
         }
     }
 }
@@ -165,6 +190,7 @@ pub struct ServerRuntime {
     pub phase: ConnectionPhase,
     pub current_nick: String,
     pub is_away: bool,
+    pub auto_away_active: bool,
     pub buffers: BTreeMap<String, BufferState>,
     pub raw_log: VecDeque<RawIrcEntry>,
     pub cap: CapState,
@@ -234,6 +260,7 @@ impl ServerRuntime {
             phase: ConnectionPhase::Disconnected,
             current_nick,
             is_away: false,
+            auto_away_active: false,
             buffers,
             raw_log: VecDeque::new(),
             cap: CapState::new(),
@@ -406,10 +433,14 @@ impl ServerRuntime {
     }
 
     pub fn to_snapshot(&self) -> ServerSnapshot {
+        self.to_snapshot_bounded(usize::MAX)
+    }
+
+    pub fn to_snapshot_bounded(&self, max_messages_per_buffer: usize) -> ServerSnapshot {
         let mut buffers: Vec<BufferSnapshot> = self
             .buffers
             .values()
-            .map(|b| b.to_snapshot(&self.isupport))
+            .map(|b| b.to_snapshot_bounded(&self.isupport, max_messages_per_buffer))
             .collect();
         buffers.sort_by(|a, b| {
             let order = |k: BufferKind| match k {
@@ -449,6 +480,8 @@ pub fn spawn_server_connection(
                     return;
                 }
                 rt.phase = ConnectionPhase::Connecting;
+                rt.is_away = false;
+                rt.auto_away_active = false;
                 rt.cap = CapState::new();
                 rt.isupport = IsupportState::new();
                 rt.batches = BatchTracker::new();
@@ -825,6 +858,42 @@ where
                         }
                         inspector_dirty = true;
                     }
+                    Some(ConnectionControl::SetAutoAway(maybe_msg)) => {
+                        let maybe_irc = {
+                            let mut rt = runtime.lock().unwrap();
+                            if rt.phase != ConnectionPhase::Connected {
+                                None
+                            } else {
+                                match maybe_msg {
+                                    Some(reason) => {
+                                        if !rt.is_away {
+                                            rt.auto_away_active = true;
+                                            Some(IrcMessage::new("AWAY", vec![reason]))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    None => {
+                                        if rt.auto_away_active {
+                                            rt.auto_away_active = false;
+                                            Some(IrcMessage::new("AWAY", vec![]))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(msg) = maybe_irc {
+                            if send_irc_message(&mut write_half, runtime, sink, &msg, false)
+                                .await
+                                .is_err()
+                            {
+                                return registered_at_least_once;
+                            }
+                            inspector_dirty = true;
+                        }
+                    }
                     Some(ConnectionControl::Disconnect(reason)) => {
                         let quit = IrcMessage::quit(reason);
                         let _ = send_irc_message(&mut write_half, runtime, sink, &quit, false).await;
@@ -932,6 +1001,9 @@ async fn send_raw_wire<W: AsyncWrite + Unpin>(
         .unwrap_or_default();
 
     let mut rt = runtime.lock().unwrap();
+    if command.eq_ignore_ascii_case("AWAY") {
+        rt.auto_away_active = false;
+    }
     rt.tx_lines += 1;
     rt.tx_bytes += wire.len() as u64;
     let raw_entry = rt.push_raw_entry(
@@ -1018,6 +1090,7 @@ async fn handle_user_input<W: AsyncWrite + Unpin>(
                 outgoing.push(attach_label(&mut rt.labels, has_label, IrcMessage::nick(new_nick), "NICK"));
             }
             UserCommand::Away { message } => {
+                rt.auto_away_active = false;
                 let m = match message {
                     Some(text) => IrcMessage::new("AWAY", vec![text]),
                     None => IrcMessage::new("AWAY", vec![]),
@@ -1530,6 +1603,7 @@ fn process_incoming_message(
         "305" => {
             let mut rt = runtime.lock().unwrap();
             rt.is_away = false;
+            rt.auto_away_active = false;
             emit_phase_locked(&rt, sink);
             if let Some(text) = msg.trailing() {
                 drop(rt);
@@ -1885,6 +1959,9 @@ fn dispatch_standard_message(
                 let isupport = rt.isupport.clone();
                 if nick.eq_ignore_ascii_case(&rt.current_nick) {
                     rt.is_away = away_msg.is_some();
+                    if away_msg.is_none() {
+                        rt.auto_away_active = false;
+                    }
                     emit_phase_locked(&rt, sink);
                 }
                 let key = nick.to_ascii_lowercase();
@@ -2092,7 +2169,8 @@ fn handle_privmsg_or_notice(
     let (buf, created) = rt.ensure_buffer(&buffer_name, buffer_kind);
     let canonical_buf_name = buf.name.clone();
     buf.push_message(chat.clone());
-    if !is_self && !buf.active_buffer && !suppress_notifications {
+    let should_mark_unread_baseline = !is_self && !buf.active_buffer && !suppress_notifications;
+    if should_mark_unread_baseline {
         buf.unread_count += 1;
         if is_highlight {
             buf.mention_count += 1;
@@ -2110,6 +2188,13 @@ fn handle_privmsg_or_notice(
         sink.emit(EngineEvent::BufferUpdated {
             server_id: server_id.clone(),
             buffer,
+        });
+    }
+
+    if should_mark_unread_baseline {
+        sink.write_db(DbWriteOp::EnsureUnreadBaseline {
+            server_id: server_id.clone(),
+            buffer_name: canonical_buf_name.clone(),
         });
     }
 

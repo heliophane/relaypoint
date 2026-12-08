@@ -1,0 +1,9 @@
+.git
+.github
+target
+dist
+macos
+windows
+data
+*.log
+.DS_Store

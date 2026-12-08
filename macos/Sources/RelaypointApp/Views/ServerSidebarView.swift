@@ -6,6 +6,7 @@ struct ServerSidebarView: View {
     let onAddServer: () -> Void
     let onEditServer: (ServerConfig) -> Void
     let onOpenQuickSwitcher: () -> Void
+    var onOpenSettings: () -> Void = {}
 
     @LocalState private var expandedServers: Set<String> = []
     @LocalState private var hoveredServerId: String? = nil
@@ -51,6 +52,11 @@ struct ServerSidebarView: View {
             .liquidSoftScrollEdges([.top, .bottom])
 
             Divider().opacity(0.4)
+
+            if store.sessionMode == .remote {
+                remoteStatusBar
+                Divider().opacity(0.35)
+            }
 
             HStack(spacing: 8) {
                 Button {
@@ -310,6 +316,60 @@ struct ServerSidebarView: View {
                 store.selectBuffer(serverId: serverId, bufferName: buffer.name)
             }
         }
+    }
+
+    @ViewBuilder
+    private var remoteStatusBar: some View {
+        let status = store.remoteStatus
+        let state = status?.state ?? .connecting
+        let dotColor: Color = {
+            switch state {
+            case .connected: return .green
+            case .connecting, .authenticating, .reconnecting: return .orange
+            case .authFailed, .error, .disconnected: return .red
+            }
+        }()
+        let text: String = {
+            if state == .connected {
+                if let rtt = status?.rttMs {
+                    return "Remote · \(rtt) ms"
+                }
+                return "Remote · Connected"
+            }
+            return "Remote · \(state.label)"
+        }()
+
+        HStack(spacing: 6) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+            Text(text)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(state == .connected ? AnyShapeStyle(.secondary) : AnyShapeStyle(dotColor))
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if state != .connected && state != .connecting && state != .authenticating {
+                Button {
+                    if state == .authFailed || state == .error {
+                        onOpenSettings()
+                    } else {
+                        store.reconnectRemote()
+                    }
+                } label: {
+                    Image(systemName: state == .authFailed || state == .error ? "gearshape" : "arrow.clockwise")
+                        .font(.caption2)
+                }
+                .buttonStyle(.borderless)
+                .help(state == .authFailed || state == .error ? "Open Remote Settings" : "Reconnect Now")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onOpenSettings()
+        }
+        .help(status?.url ?? "Remote session settings")
     }
 
     private func iconName(for kind: BufferKind) -> String {

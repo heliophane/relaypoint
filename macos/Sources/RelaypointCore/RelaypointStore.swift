@@ -127,7 +127,19 @@ public final class RelaypointStore {
     public private(set) var rawLogsByServer: [String: [RawIrcEntry]] = [:]
     public private(set) var inspectorsByServer: [String: ServerInspectorSnapshot] = [:]
 
-    public var isDevToolsVisible: Bool = false
+    public private(set) var sessionMode: SessionMode = .local
+    public private(set) var sessionProfile: SessionProfile = SessionProfile()
+    public private(set) var hasSavedRemoteToken: Bool = false
+    public private(set) var remoteStatus: RemoteStatusSnapshot? = nil
+    public var isLoadingOlderHistory: Bool = false
+
+    public var isDevToolsVisible: Bool = false {
+        didSet {
+            if oldValue != isDevToolsVisible {
+                syncRawLogSubscriptionIfNeeded()
+            }
+        }
+    }
     public var isMemberListVisible: Bool = true
     public var devToolsTab: DevToolsTab = .rawConsole
     public var isRawLogPaused: Bool = false
@@ -141,56 +153,71 @@ public final class RelaypointStore {
 
     public var preferences: UserPreferences = UserPreferences()
 
-    private let client: RelaypointClient
+    private var client: RelaypointClient
+    private var activeWakeHolder: StoreWakeHolder
+    private var sessionGeneration: UInt64 = 1
+    private let profileStore: SessionProfileStore
+    private let dbPath: String
+    private let defaultNick: String
+    private let disableOsVault: Bool
     private var drainScheduled = false
     private let maxMessagesPerBuffer = 2000
     private let maxRawLogPerServer = 4000
     private var burstStartDate: Date?
+    private var buffersWithLoadedHistory: Set<String> = []
 
-    public init(dbPath: String? = nil, defaultNick: String? = nil, disableOsVault: Bool = false) throws {
+    public convenience init(dbPath: String? = nil, defaultNick: String? = nil, disableOsVault: Bool = false) throws {
+        let ephemeralDefaults = UserDefaults(suiteName: "relaypoint.ephemeral.\(UUID().uuidString)") ?? .standard
+        let ephemeralProfileStore = SessionProfileStore(defaults: ephemeralDefaults, useKeychain: false)
+        try self.init(
+            profileStore: ephemeralProfileStore,
+            dbPath: dbPath,
+            defaultNick: defaultNick,
+            disableOsVault: disableOsVault
+        )
+    }
+
+    public init(
+        profileStore: SessionProfileStore,
+        dbPath: String? = nil,
+        defaultNick: String? = nil,
+        disableOsVault: Bool = false
+    ) throws {
         let resolvedDbPath = dbPath ?? Self.defaultDatabasePath()
         let resolvedNick = defaultNick ?? NSUserName()
+        self.profileStore = profileStore
+        self.dbPath = resolvedDbPath
+        self.defaultNick = resolvedNick
+        self.disableOsVault = disableOsVault
         self.coreVersion = RelaypointClient.coreVersion()
 
-        let box = StoreWakeHolder()
+        let profile = profileStore.loadProfile()
+        self.sessionProfile = profile
+        self.hasSavedRemoteToken = profileStore.hasToken()
+        let remoteCfg = profileStore.buildRemoteConfig(from: profile)
+        self.sessionMode = remoteCfg != nil ? .remote : .local
 
+        let holder = StoreWakeHolder(generation: 1)
+        self.activeWakeHolder = holder
         let cfg = EngineConfig(
             dbPath: resolvedDbPath,
             defaultNick: resolvedNick,
-            disableOsVault: disableOsVault
+            disableOsVault: disableOsVault,
+            remote: remoteCfg
         )
         self.client = try RelaypointClient(config: cfg) {
             DispatchQueue.main.async {
-                box.store?.scheduleDrain()
+                guard let store = holder.store, store.sessionGeneration == holder.generation else { return }
+                store.scheduleDrain()
             }
         }
-        box.store = self
+        holder.store = self
 
         let initial = client.snapshot()
-        self.servers = initial.servers
-        if let prefsJson = initial.preferencesJson,
-           let prefsData = prefsJson.data(using: .utf8),
-           let decodedPrefs = try? JSONDecoder().decode(UserPreferences.self, from: prefsData)
-        {
-            self.preferences = decodedPrefs
-        }
-        for srv in initial.servers {
-            self.inspectorsByServer[srv.config.id] = srv.inspector
-            self.rawLogsByServer[srv.config.id] = client.rawLog(serverId: srv.config.id, limit: 500)
-        }
-        let preferredServer = initial.servers.first(where: { $0.phase == .connected })
-            ?? initial.servers.first(where: { $0.config.autoConnect })
-            ?? initial.servers.first
-        if let first = preferredServer {
-            self.selectedServerId = first.config.id
-            let preferredBuf = first.buffers.first(where: { $0.kind == .channel })?.name
-                ?? first.buffers.first?.name
-                ?? "*status"
-            self.selectedBufferName = preferredBuf
-            _ = client.dispatch(.markBufferRead(serverId: first.config.id, bufferName: preferredBuf))
-        }
+        self.remoteStatus = client.remoteStatus()
+        self.applySnapshot(initial, markSelectedRead: self.sessionMode == .local)
 
-        // Drain any events produced synchronously during auto-connect startup
+        // Drain any events produced synchronously during startup
         self.drainPendingEvents()
     }
 
@@ -405,8 +432,200 @@ public final class RelaypointStore {
     }
 
     public func refreshInspector(serverId: String) {
-        if let insp = client.serverInspector(serverId: serverId) {
-            inspectorsByServer[serverId] = insp
+        if sessionMode == .local {
+            if let insp = client.serverInspector(serverId: serverId) {
+                inspectorsByServer[serverId] = insp
+            }
+            return
+        }
+        let activeClient = client
+        let expectedGen = sessionGeneration
+        Task {
+            let insp = await Task.detached(priority: .utility) {
+                activeClient.serverInspector(serverId: serverId)
+            }.value
+            guard self.sessionGeneration == expectedGen, let insp else { return }
+            self.inspectorsByServer[serverId] = insp
+        }
+    }
+
+    public func switchSession(profile: SessionProfile, authToken: String?, clearAuthToken: Bool) throws {
+        if clearAuthToken {
+            profileStore.deleteToken()
+        } else if let token = authToken, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            profileStore.saveToken(token.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        profileStore.saveProfile(profile)
+
+        let remoteCfg = profileStore.buildRemoteConfig(from: profile)
+        if profile.mode == .remote && remoteCfg == nil {
+            throw NSError(
+                domain: "RelaypointStore",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Remote server URL cannot be empty."]
+            )
+        }
+
+        sessionGeneration &+= 1
+        let nextGen = sessionGeneration
+        activeWakeHolder.store = nil
+
+        let newHolder = StoreWakeHolder(generation: nextGen)
+        let cfg = EngineConfig(
+            dbPath: dbPath,
+            defaultNick: defaultNick,
+            disableOsVault: disableOsVault,
+            remote: remoteCfg
+        )
+        let newClient = try RelaypointClient(config: cfg) {
+            DispatchQueue.main.async {
+                guard let store = newHolder.store, store.sessionGeneration == newHolder.generation else { return }
+                store.scheduleDrain()
+            }
+        }
+        newHolder.store = self
+
+        self.activeWakeHolder = newHolder
+        self.client = newClient
+        self.sessionProfile = profile
+        self.hasSavedRemoteToken = profileStore.hasToken()
+        self.sessionMode = remoteCfg != nil ? .remote : .local
+        self.servers = []
+        self.rawLogsByServer = [:]
+        self.inspectorsByServer = [:]
+        self.buffersWithLoadedHistory = []
+        self.selectedServerId = nil
+        self.selectedBufferName = nil
+        self.replyTargetMessage = nil
+        self.lastBannerError = nil
+        self.drainScheduled = false
+
+        self.remoteStatus = newClient.remoteStatus()
+        self.applySnapshot(newClient.snapshot(), markSelectedRead: self.sessionMode == .local)
+        self.drainPendingEvents()
+        self.syncRawLogSubscriptionIfNeeded()
+    }
+
+    public func buildRemoteConfigForTest(profile: SessionProfile, tokenOverride: String?) -> RemoteConfig? {
+        let trimmedOverride = tokenOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveOverride = (trimmedOverride?.isEmpty == false) ? trimmedOverride : nil
+        return profileStore.buildRemoteConfig(from: profile, tokenOverride: effectiveOverride)
+    }
+
+    public func reconnectRemote() {
+        _ = client.dispatch(.reconnectRemote)
+    }
+
+    public func testRemoteConnection(_ config: RemoteConfig) async -> RemoteTestResult {
+        await Task.detached(priority: .userInitiated) {
+            RelaypointClient.testRemoteConnection(config)
+        }.value
+    }
+
+    public func searchHistoryAsync(_ query: HistoryQueryDTO) async -> [HistorySearchHit] {
+        let activeClient = client
+        return await Task.detached(priority: .userInitiated) {
+            activeClient.searchHistory(query)
+        }.value
+    }
+
+    public func loadOlderHistory(serverId: String, bufferName: String) async {
+        guard !isLoadingOlderHistory else { return }
+        guard let sIdx = servers.firstIndex(where: { $0.config.id == serverId }),
+              let bIdx = servers[sIdx].buffers.firstIndex(where: { $0.name.caseInsensitiveCompare(bufferName) == .orderedSame })
+        else { return }
+
+        let oldest = servers[sIdx].buffers[bIdx].messages.first
+        let query = BufferHistoryQueryDTO(
+            serverId: serverId,
+            bufferName: servers[sIdx].buffers[bIdx].name,
+            beforeTsMs: oldest?.timestampMs,
+            beforeId: oldest?.id,
+            limit: 100
+        )
+
+        isLoadingOlderHistory = true
+        defer { isLoadingOlderHistory = false }
+
+        let activeClient = client
+        let expectedGen = sessionGeneration
+        let page = await Task.detached(priority: .userInitiated) {
+            activeClient.loadBufferHistory(query)
+        }.value
+
+        guard self.sessionGeneration == expectedGen else { return }
+        guard let sIdx2 = servers.firstIndex(where: { $0.config.id == serverId }),
+              let bIdx2 = servers[sIdx2].buffers.firstIndex(where: { $0.name.caseInsensitiveCompare(bufferName) == .orderedSame })
+        else { return }
+
+        let existingIds = Set(servers[sIdx2].buffers[bIdx2].messages.map(\.id))
+        let olderUnique = page.messages.filter { !existingIds.contains($0.id) }
+        if !olderUnique.isEmpty {
+            servers[sIdx2].buffers[bIdx2].messages.insert(contentsOf: olderUnique, at: 0)
+            buffersWithLoadedHistory.insert("\(serverId)\0\(bufferName.lowercased())")
+        }
+        servers[sIdx2].buffers[bIdx2].hasMoreHistory = page.hasMore
+    }
+
+    private func syncRawLogSubscriptionIfNeeded() {
+        guard sessionMode == .remote else { return }
+        let enabled = isDevToolsVisible
+        _ = client.dispatch(.setRawLogSubscription(enabled: enabled))
+        if enabled, let srvId = selectedServer?.config.id, rawLogsByServer[srvId]?.isEmpty != false {
+            let activeClient = client
+            let expectedGen = sessionGeneration
+            Task {
+                let entries = await Task.detached(priority: .utility) {
+                    activeClient.rawLog(serverId: srvId, limit: 500)
+                }.value
+                guard self.sessionGeneration == expectedGen, !entries.isEmpty else { return }
+                self.rawLogsByServer[srvId] = entries
+            }
+        }
+    }
+
+    private func applySnapshot(_ initial: EngineSnapshot, markSelectedRead: Bool) {
+        self.servers = initial.servers
+        if let prefsJson = initial.preferencesJson,
+           let prefsData = prefsJson.data(using: .utf8),
+           let decodedPrefs = try? JSONDecoder().decode(UserPreferences.self, from: prefsData)
+        {
+            self.preferences = decodedPrefs
+        }
+        for srv in initial.servers {
+            self.inspectorsByServer[srv.config.id] = srv.inspector
+            if sessionMode == .local {
+                self.rawLogsByServer[srv.config.id] = client.rawLog(serverId: srv.config.id, limit: 500)
+            }
+        }
+
+        let currentValid = selectedServerId.flatMap { sid in
+            initial.servers.first(where: { $0.config.id == sid })
+        }
+        let chosenServer = currentValid
+            ?? initial.servers.first(where: { $0.phase == .connected })
+            ?? initial.servers.first(where: { $0.config.autoConnect })
+            ?? initial.servers.first
+
+        if let srv = chosenServer {
+            self.selectedServerId = srv.config.id
+            let currentBufValid = selectedBufferName.flatMap { bname in
+                srv.buffers.first(where: { $0.name.caseInsensitiveCompare(bname) == .orderedSame })?.name
+            }
+            let preferredBuf = currentBufValid
+                ?? srv.buffers.first(where: { $0.kind == .channel })?.name
+                ?? srv.buffers.first?.name
+                ?? "*status"
+            self.selectedBufferName = preferredBuf
+            if markSelectedRead {
+                _ = client.dispatch(.markBufferRead(serverId: srv.config.id, bufferName: preferredBuf))
+                if let sIdx = servers.firstIndex(where: { $0.config.id == srv.config.id }),
+                   let bIdx = servers[sIdx].buffers.firstIndex(where: { $0.name.caseInsensitiveCompare(preferredBuf) == .orderedSame })
+                {
+                    servers[sIdx].buffers[bIdx].unreadCount = 0
+                    servers[sIdx].buffers[bIdx].mentionCount = 0
+                }
+            }
         }
     }
 
@@ -526,10 +745,14 @@ public final class RelaypointStore {
             guard let sIdx = servers.firstIndex(where: { $0.config.id == serverId }) else { return }
             if let bIdx = servers[sIdx].buffers.firstIndex(where: { $0.name.caseInsensitiveCompare(bufferName) == .orderedSame }) {
                 servers[sIdx].buffers[bIdx].messages.append(message)
-                if servers[sIdx].buffers[bIdx].messages.count > maxMessagesPerBuffer {
+                let cap = buffersWithLoadedHistory.contains("\(serverId)\0\(bufferName.lowercased())")
+                    ? 10_000
+                    : maxMessagesPerBuffer
+                if servers[sIdx].buffers[bIdx].messages.count > cap {
                     servers[sIdx].buffers[bIdx].messages.removeFirst(
-                        servers[sIdx].buffers[bIdx].messages.count - maxMessagesPerBuffer
+                        servers[sIdx].buffers[bIdx].messages.count - cap
                     )
+                    servers[sIdx].buffers[bIdx].hasMoreHistory = true
                 }
             } else {
                 let kind: BufferKind = bufferName == "*status"
@@ -646,6 +869,14 @@ public final class RelaypointStore {
 
         case .errorBanner(_, let message):
             lastBannerError = message
+
+        case .sessionHydrated(let snapshot):
+            buffersWithLoadedHistory.removeAll()
+            applySnapshot(snapshot, markSelectedRead: true)
+            syncRawLogSubscriptionIfNeeded()
+
+        case .remoteStatusChanged(let status):
+            remoteStatus = status
         }
     }
 
@@ -668,4 +899,9 @@ public final class RelaypointStore {
 
 private final class StoreWakeHolder: @unchecked Sendable {
     weak var store: RelaypointStore?
+    let generation: UInt64
+
+    init(generation: UInt64) {
+        self.generation = generation
+    }
 }

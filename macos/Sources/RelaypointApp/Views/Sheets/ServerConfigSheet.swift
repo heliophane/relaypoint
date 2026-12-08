@@ -190,6 +190,11 @@ struct ServerConfigSheet: View {
                     if authMethod == .sasl || authMethod == .saslOrNickServ {
                         TextField("Client TLS Cert PEM Path (for EXTERNAL)", text: $clientCertPath)
                         TextField("Client TLS Key PEM Path (for EXTERNAL)", text: $clientKeyPath)
+                        if store.sessionMode == .remote {
+                            Text("In Remote mode, cert/key paths refer to files on the remote daemon server.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 } header: {
                     Text("Authentication & Credential Vault")

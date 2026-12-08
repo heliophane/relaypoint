@@ -9,4 +9,7 @@ pub mod tls;
 
 pub use engine::{RelaypointEngine, WakeCallbackFn};
 pub use models::*;
-pub use tls::{build_tls_connector, normalize_fingerprint, sha256_fingerprint_colon, FingerprintAwareVerifier};
+pub use tls::{
+    build_custom_tls_connector, build_tls_connector, normalize_fingerprint,
+    sha256_fingerprint_colon, FingerprintAwareVerifier,
+};

@@ -40,6 +40,9 @@ struct MainWindowView: View {
                 },
                 onOpenQuickSwitcher: {
                     showQuickSwitcher = true
+                },
+                onOpenSettings: {
+                    showSettings = true
                 }
             )
             .navigationSplitViewColumnWidth(min: 215, ideal: 238, max: 300)
@@ -49,7 +52,9 @@ struct MainWindowView: View {
 
                 Divider()
 
-                ChatTimelineView(store: store)
+                ChatTimelineView(store: store, onOpenSettings: {
+                    showSettings = true
+                })
 
                 Divider()
 

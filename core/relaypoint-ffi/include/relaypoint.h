@@ -23,6 +23,9 @@ char *rp_engine_snapshot(RelaypointEngine *engine);
 char *rp_engine_server_inspector(RelaypointEngine *engine, const char *server_id);
 char *rp_engine_raw_log(RelaypointEngine *engine, const char *server_id, uint32_t limit);
 char *rp_engine_search_history(RelaypointEngine *engine, const char *query_json);
+char *rp_engine_load_buffer_history(RelaypointEngine *engine, const char *query_json);
+char *rp_engine_remote_status(RelaypointEngine *engine);
+char *rp_test_remote_connection(const char *remote_config_json);
 char *rp_parse_irc_line(const char *raw_line);
 
 #ifdef __cplusplus

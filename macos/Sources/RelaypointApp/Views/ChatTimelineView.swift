@@ -9,6 +9,7 @@ private extension NSAttributedString.Key {
 
 struct ChatTimelineView: View {
     @Bindable var store: RelaypointStore
+    var onOpenSettings: () -> Void = {}
 
     @Environment(\.colorScheme) private var colorScheme
     @LocalState private var isAtBottom: Bool = true
@@ -20,6 +21,33 @@ struct ChatTimelineView: View {
         let bufferKey = buffer.map { "\($0.serverId)\0\($0.name)" } ?? ""
 
         VStack(spacing: 0) {
+            if store.sessionMode == .remote, let status = store.remoteStatus, status.state != .connected {
+                HStack(spacing: 8) {
+                    Image(systemName: status.state == .authFailed || status.state == .error ? "exclamationmark.octagon.fill" : "antenna.radiowaves.left.and.right")
+                        .foregroundStyle(status.state == .authFailed || status.state == .error ? .red : .orange)
+                    Text(status.lastError ?? "Remote daemon: \(status.state.label)")
+                        .font(.caption)
+                        .lineLimit(2)
+                    Spacer()
+                    if status.state == .authFailed || status.state == .error {
+                        Button("Settings…") { onOpenSettings() }
+                            .liquidGlassButton()
+                            .controlSize(.mini)
+                            .fixedSize(horizontal: true, vertical: false)
+                    } else {
+                        Button("Reconnect") { store.reconnectRemote() }
+                            .liquidGlassButton()
+                            .controlSize(.mini)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .liquidGlassRounded(.regular, tint: status.state == .authFailed || status.state == .error ? .red : .orange, cornerRadius: 10)
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+            }
+
             if let err = store.lastBannerError {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -38,6 +66,35 @@ struct ChatTimelineView: View {
                 .liquidGlassRounded(.regular, tint: .orange, cornerRadius: 10)
                 .padding(.horizontal, 12)
                 .padding(.top, 6)
+            }
+
+            if let buffer, buffer.hasMoreHistory {
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button {
+                        Task {
+                            await store.loadOlderHistory(serverId: buffer.serverId, bufferName: buffer.name)
+                        }
+                    } label: {
+                        if store.isLoadingOlderHistory {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("Loading older messages…")
+                            }
+                        } else {
+                            Label("Load older messages", systemImage: "clock.arrow.circlepath")
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .disabled(store.isLoadingOlderHistory)
+                    Spacer()
+                }
+                .padding(.vertical, 4)
+                .background(.bar.opacity(0.6))
+                Divider().opacity(0.35)
             }
 
             IrcTranscriptView(
@@ -466,13 +523,31 @@ private struct IrcTranscriptView: NSViewRepresentable {
             } else if let storage = textView.textStorage {
                 let savedSelection = bufferChanged ? [] : textView.selectedRanges
                 let savedClipOrigin = scrollView.contentView.bounds.origin
+                let isPrepend = !bufferChanged
+                    && !styleChanged
+                    && !renderedFingerprints.isEmpty
+                    && newFingerprints.count > renderedFingerprints.count
+                    && Array(newFingerprints.suffix(renderedFingerprints.count)) == renderedFingerprints
+                if isPrepend, let container = textView.textContainer {
+                    textView.layoutManager?.ensureLayout(for: container)
+                }
+                let oldDocHeight = textView.frame.height
 
                 let rebuilt = TranscriptFormatter.formatAll(messages: view.messages, style: style)
                 storage.beginEditing()
                 storage.setAttributedString(rebuilt)
                 storage.endEditing()
 
-                if bufferChanged || wasAtBottom || needsScrollToBottom {
+                if isPrepend {
+                    if let container = textView.textContainer {
+                        textView.layoutManager?.ensureLayout(for: container)
+                    }
+                    let deltaHeight = max(0, textView.frame.height - oldDocHeight)
+                    let adjustedOrigin = NSPoint(x: savedClipOrigin.x, y: savedClipOrigin.y + deltaHeight)
+                    scrollView.contentView.scroll(to: adjustedOrigin)
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                    syncAtBottomState()
+                } else if bufferChanged || wasAtBottom || needsScrollToBottom {
                     if bufferChanged {
                         textView.setSelectedRanges([], affinity: .downstream, stillSelecting: false)
                     } else {

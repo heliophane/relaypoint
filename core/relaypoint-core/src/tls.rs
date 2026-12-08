@@ -222,6 +222,31 @@ pub fn build_tls_connector(
     config: &ServerConfig,
     observed_tls: Arc<Mutex<TlsInspectorInfo>>,
 ) -> Result<TlsConnector, String> {
+    build_tls_connector_with_options(
+        config.verify_tls,
+        config.cert_fingerprint_sha256.clone(),
+        config.client_cert_path.as_deref(),
+        config.client_key_path.as_deref(),
+        observed_tls,
+    )
+}
+
+/// Builds a `tokio_rustls::TlsConnector` for non-IRC TLS clients (such as remote daemon connections).
+pub fn build_custom_tls_connector(
+    verify_tls: bool,
+    cert_fingerprint_sha256: Option<String>,
+    observed_tls: Arc<Mutex<TlsInspectorInfo>>,
+) -> Result<TlsConnector, String> {
+    build_tls_connector_with_options(verify_tls, cert_fingerprint_sha256, None, None, observed_tls)
+}
+
+fn build_tls_connector_with_options(
+    verify_tls: bool,
+    cert_fingerprint_sha256: Option<String>,
+    client_cert_path: Option<&str>,
+    client_key_path: Option<&str>,
+    observed_tls: Arc<Mutex<TlsInspectorInfo>>,
+) -> Result<TlsConnector, String> {
     let mut root_store = RootCertStore::empty();
 
     let native = rustls_native_certs::load_native_certs();
@@ -234,8 +259,8 @@ pub fn build_tls_connector(
 
     let verifier = Arc::new(FingerprintAwareVerifier::new(
         Arc::new(root_store),
-        config.verify_tls,
-        config.cert_fingerprint_sha256.clone(),
+        verify_tls,
+        cert_fingerprint_sha256,
         observed_tls.clone(),
     )?);
 
@@ -246,8 +271,8 @@ pub fn build_tls_connector(
         .with_custom_certificate_verifier(verifier);
 
     let client_config = match (
-        config.client_cert_path.as_deref().filter(|s| !s.trim().is_empty()),
-        config.client_key_path.as_deref().filter(|s| !s.trim().is_empty()),
+        client_cert_path.filter(|s| !s.trim().is_empty()),
+        client_key_path.filter(|s| !s.trim().is_empty()),
     ) {
         (Some(cert_path), Some(key_path)) => {
             let certs = load_certs_pem(cert_path)?;

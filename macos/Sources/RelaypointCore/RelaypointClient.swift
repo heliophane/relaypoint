@@ -143,4 +143,69 @@ public final class RelaypointClient: @unchecked Sendable {
         }
         return (try? decoder.decode([HistorySearchHit].self, from: Data(raw.utf8))) ?? []
     }
+
+    public func loadBufferHistory(_ query: BufferHistoryQueryDTO) -> BufferHistoryPage {
+        let fallback = BufferHistoryPage(
+            serverId: query.serverId,
+            bufferName: query.bufferName,
+            messages: [],
+            hasMore: false
+        )
+        guard let handle,
+              let data = try? encoder.encode(query),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return fallback
+        }
+        let raw = json.withCString { ptr -> String in
+            guard let res = rp_engine_load_buffer_history(handle, ptr) else { return "" }
+            defer { rp_string_free(res) }
+            return String(cString: res)
+        }
+        guard !raw.isEmpty else { return fallback }
+        return (try? decoder.decode(BufferHistoryPage.self, from: Data(raw.utf8))) ?? fallback
+    }
+
+    public func remoteStatus() -> RemoteStatusSnapshot? {
+        guard let handle, let ptr = rp_engine_remote_status(handle) else { return nil }
+        defer { rp_string_free(ptr) }
+        let raw = String(cString: ptr)
+        guard raw != "null" else { return nil }
+        return try? decoder.decode(RemoteStatusSnapshot.self, from: Data(raw.utf8))
+    }
+
+    public static func testRemoteConnection(_ config: RemoteConfig) -> RemoteTestResult {
+        let enc = JSONEncoder()
+        let dec = JSONDecoder()
+        guard let data = try? enc.encode(config),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return RemoteTestResult(
+                ok: false,
+                error: "Failed encoding RemoteConfig",
+                daemonVersion: nil,
+                rttMs: nil,
+                tlsVerified: nil,
+                observedFingerprint: nil,
+                serverCount: nil
+            )
+        }
+        let raw = json.withCString { ptr -> String in
+            guard let res = rp_test_remote_connection(ptr) else { return "" }
+            defer { rp_string_free(res) }
+            return String(cString: res)
+        }
+        guard let decoded = try? dec.decode(RemoteTestResult.self, from: Data(raw.utf8)) else {
+            return RemoteTestResult(
+                ok: false,
+                error: "Failed decoding remote test response",
+                daemonVersion: nil,
+                rttMs: nil,
+                tlsVerified: nil,
+                observedFingerprint: nil,
+                serverCount: nil
+            )
+        }
+        return decoded
+    }
 }

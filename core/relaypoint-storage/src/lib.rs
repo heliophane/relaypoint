@@ -3,14 +3,14 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use relaypoint_irc::{AuthMethod, SaslMechanism};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod secrets;
 pub use secrets::{
-    open_secret_store, sasl_secret_account, server_pass_secret_account, MemorySecretStore,
-    SecretStore,
+    open_secret_store, open_secret_store_for_path, sasl_secret_account, server_pass_secret_account,
+    FileSecretStore, MemorySecretStore, SecretStore,
 };
 
 #[derive(Debug, Error)]
@@ -131,6 +131,18 @@ pub struct HistorySearchHit {
     pub kind: String,
     pub sender_nick: String,
     pub content: String,
+}
+
+/// Summary produced when importing an existing local SQLite database into a daemon DB.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    pub servers_imported: usize,
+    pub messages_imported: usize,
+    pub reactions_imported: usize,
+    pub channel_settings_imported: usize,
+    pub preferences_imported: bool,
+    pub servers_needing_credentials: Vec<String>,
 }
 
 /// Thread-safe SQLite storage layer with WAL mode and FTS5 message search.
@@ -496,6 +508,428 @@ impl Storage {
         Ok(())
     }
 
+    /// Records `last_read_ts` monotonically for a buffer.
+    pub fn update_last_read_ts(
+        &self,
+        server_id: &str,
+        channel_name: &str,
+        last_read_ts: i64,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Poisoned)?;
+        conn.execute(
+            "INSERT INTO channel_settings (server_id, channel_name, last_read_ts)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(server_id, channel_name) DO UPDATE SET
+                last_read_ts = MAX(channel_settings.last_read_ts, excluded.last_read_ts)",
+            params![server_id, channel_name, last_read_ts],
+        )?;
+        Ok(())
+    }
+
+    /// Ensures a `channel_settings` row exists (with `last_read_ts = 0` if unseen) so new
+    /// buffers receiving unread messages while detached preserve their unread count across restarts.
+    pub fn ensure_unread_baseline(
+        &self,
+        server_id: &str,
+        channel_name: &str,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Poisoned)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO channel_settings (server_id, channel_name, last_read_ts)
+             VALUES (?1, ?2, 0)",
+            params![server_id, channel_name],
+        )?;
+        Ok(())
+    }
+
+    /// Recomputes `(unread_count, mention_count)` per buffer from persisted `last_read_ts`.
+    pub fn load_unread_counts(
+        &self,
+        server_id: &str,
+    ) -> Result<HashMap<String, (u32, u32)>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Poisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT m.buffer_name,
+                    COUNT(*),
+                    SUM(CASE WHEN m.is_highlight != 0 THEN 1 ELSE 0 END)
+             FROM messages m
+             JOIN channel_settings cs
+               ON cs.server_id = m.server_id
+              AND LOWER(cs.channel_name) = LOWER(m.buffer_name)
+             WHERE m.server_id = ?1
+               AND m.is_echo = 0
+               AND m.kind IN ('privmsg', 'action', 'notice')
+               AND m.timestamp_ms > cs.last_read_ts
+             GROUP BY LOWER(m.buffer_name)",
+        )?;
+        let rows = stmt.query_map(params![server_id], |row| {
+            let bname: String = row.get(0)?;
+            let unread: i64 = row.get(1)?;
+            let mentions: Option<i64> = row.get(2)?;
+            Ok((
+                bname.to_ascii_lowercase(),
+                (
+                    unread.max(0) as u32,
+                    mentions.unwrap_or(0).max(0) as u32,
+                ),
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for item in rows {
+            let (buf_key, counts) = item?;
+            map.insert(buf_key, counts);
+        }
+        Ok(map)
+    }
+
+    /// Returns true if any message exists strictly older than `(before_ts_ms, before_id)` in the buffer.
+    pub fn has_messages_before_cursor(
+        &self,
+        server_id: &str,
+        buffer_name: &str,
+        before_ts_ms: i64,
+        before_id: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Poisoned)?;
+        let exists = match before_id {
+            Some(bid) => conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM messages
+                        WHERE server_id = ?1 AND buffer_name = ?2
+                          AND (
+                            timestamp_ms < ?3
+                            OR (
+                              timestamp_ms = ?3
+                              AND rowid_pk < COALESCE((SELECT rowid_pk FROM messages WHERE id = ?4 LIMIT 1), 0)
+                            )
+                          )
+                    )",
+                    params![server_id, buffer_name, before_ts_ms, bid],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap_or(0),
+            None => conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM messages
+                        WHERE server_id = ?1 AND buffer_name = ?2 AND timestamp_ms < ?3
+                    )",
+                    params![server_id, buffer_name, before_ts_ms],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap_or(0),
+        };
+        Ok(exists != 0)
+    }
+
+    /// Returns true if any message exists strictly older than `before_ts_ms` in the buffer.
+    pub fn has_messages_before(
+        &self,
+        server_id: &str,
+        buffer_name: &str,
+        before_ts_ms: i64,
+    ) -> Result<bool, StorageError> {
+        self.has_messages_before_cursor(server_id, buffer_name, before_ts_ms, None)
+    }
+
+    /// Imports servers, preferences, channel settings, messages, and reactions from an existing
+    /// local Relaypoint SQLite database file into this store.
+    pub fn import_from_db(
+        &self,
+        source_path: &Path,
+        replace: bool,
+    ) -> Result<ImportReport, StorageError> {
+        let src = Connection::open_with_flags(source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut dst = self.conn.lock().map_err(|_| StorageError::Poisoned)?;
+        let tx = dst.transaction()?;
+        let mut report = ImportReport::default();
+
+        if replace {
+            tx.execute_batch(
+                "DELETE FROM message_reactions;
+                 DELETE FROM messages;
+                 DELETE FROM channel_settings;
+                 DELETE FROM servers;
+                 DELETE FROM kv_preferences;",
+            )?;
+        }
+
+        // Inspect available columns on source `servers` for forward/backward compatibility.
+        let src_cols: HashSet<String> = {
+            let mut info = src.prepare("PRAGMA table_info(servers)")?;
+            let cols = info
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<HashSet<_>, _>>()?;
+            cols
+        };
+        let auth_col = if src_cols.contains("auth_method") {
+            "auth_method"
+        } else {
+            "'saslOrNickServ'"
+        };
+        let sasl_ref_col = if src_cols.contains("sasl_password_ref") {
+            "sasl_password_ref"
+        } else {
+            "NULL"
+        };
+        let pass_ref_col = if src_cols.contains("server_password_ref") {
+            "server_password_ref"
+        } else {
+            "NULL"
+        };
+        let nickserv_col = if src_cols.contains("nickserv_service") {
+            "nickserv_service"
+        } else {
+            "'NickServ'"
+        };
+
+        let srv_sql = format!(
+            "SELECT id, name, host, port, use_tls, verify_tls, cert_fingerprint_sha256,
+                    client_cert_path, client_key_path, nick, alt_nick, username, realname,
+                    sasl_mechanism, sasl_username, sasl_password, auto_connect, auto_join_json,
+                    is_mock, {auth_col}, {sasl_ref_col}, {pass_ref_col}, {nickserv_col}
+             FROM servers"
+        );
+        {
+            let mut src_srv = src.prepare(&srv_sql)?;
+            let mut dst_srv = tx.prepare(
+                if replace {
+                    "INSERT OR REPLACE INTO servers (
+                        id, name, host, port, use_tls, verify_tls, cert_fingerprint_sha256,
+                        client_cert_path, client_key_path, nick, alt_nick, username, realname,
+                        sasl_mechanism, sasl_username, sasl_password, auto_connect, auto_join_json, is_mock,
+                        auth_method, sasl_password_ref, server_password_ref, nickserv_service
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)"
+                } else {
+                    "INSERT OR IGNORE INTO servers (
+                        id, name, host, port, use_tls, verify_tls, cert_fingerprint_sha256,
+                        client_cert_path, client_key_path, nick, alt_nick, username, realname,
+                        sasl_mechanism, sasl_username, sasl_password, auto_connect, auto_join_json, is_mock,
+                        auth_method, sasl_password_ref, server_password_ref, nickserv_service
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)"
+                },
+            )?;
+            let rows = src_srv.query_map([], |row| {
+                let id: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                let sasl_pw: String = row.get(15)?;
+                let sasl_ref: Option<String> = row.get(20)?;
+                let pass_ref: Option<String> = row.get(21)?;
+                let needs_creds = (sasl_ref.is_some() && sasl_pw.is_empty()) || pass_ref.is_some();
+                Ok((
+                    id,
+                    name,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, String>(14)?,
+                    sasl_pw,
+                    row.get::<_, i64>(16)?,
+                    row.get::<_, String>(17)?,
+                    row.get::<_, i64>(18)?,
+                    row.get::<_, String>(19)?,
+                    row.get::<_, String>(22)?,
+                    needs_creds,
+                ))
+            })?;
+            for item in rows {
+                let (
+                    id,
+                    name,
+                    host,
+                    port,
+                    use_tls,
+                    verify_tls,
+                    fp,
+                    cert,
+                    key,
+                    nick,
+                    alt_nick,
+                    username,
+                    realname,
+                    mech,
+                    sasl_user,
+                    sasl_pw,
+                    auto_connect,
+                    auto_join_json,
+                    is_mock,
+                    auth_method,
+                    nickserv,
+                    needs_creds,
+                ) = item?;
+                // OS vault refs from the source machine are not portable across hosts; clear refs
+                // unless a legacy plaintext password existed (which bootstrap will vault on first start).
+                let changed = dst_srv.execute(params![
+                    id,
+                    name,
+                    host,
+                    port,
+                    use_tls,
+                    verify_tls,
+                    fp,
+                    cert,
+                    key,
+                    nick,
+                    alt_nick,
+                    username,
+                    realname,
+                    mech,
+                    sasl_user,
+                    sasl_pw,
+                    auto_connect,
+                    auto_join_json,
+                    is_mock,
+                    auth_method,
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    nickserv,
+                ])?;
+                if changed > 0 {
+                    report.servers_imported += 1;
+                    if needs_creds {
+                        report.servers_needing_credentials.push(format!("{name} ({id})"));
+                    }
+                }
+            }
+        }
+
+        // Import preferences
+        if let Ok(mut src_prefs) = src.prepare("SELECT key, value FROM kv_preferences") {
+            let mut dst_prefs = tx.prepare(if replace {
+                "INSERT OR REPLACE INTO kv_preferences (key, value) VALUES (?1, ?2)"
+            } else {
+                "INSERT OR IGNORE INTO kv_preferences (key, value) VALUES (?1, ?2)"
+            })?;
+            let rows = src_prefs.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for item in rows {
+                let (k, v) = item?;
+                if dst_prefs.execute(params![k, v])? > 0 {
+                    report.preferences_imported = true;
+                }
+            }
+        }
+
+        // Import channel settings
+        if let Ok(mut src_cs) = src.prepare(
+            "SELECT server_id, channel_name, auto_join, muted, highlight_words_json, last_read_ts
+             FROM channel_settings",
+        ) {
+            let mut dst_cs = tx.prepare(
+                "INSERT INTO channel_settings (server_id, channel_name, auto_join, muted, highlight_words_json, last_read_ts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(server_id, channel_name) DO UPDATE SET
+                    last_read_ts = MAX(channel_settings.last_read_ts, excluded.last_read_ts)",
+            )?;
+            let rows = src_cs.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?;
+            for item in rows {
+                let (srv_id, ch, aj, muted, hw, last_read) = item?;
+                if dst_cs.execute(params![srv_id, ch, aj, muted, hw, last_read])? > 0 {
+                    report.channel_settings_imported += 1;
+                }
+            }
+        }
+
+        // Import messages (FTS5 triggers index automatically on insert)
+        {
+            let mut src_msg = src.prepare(
+                "SELECT id, server_id, buffer_name, msgid, reply_to_msgid, timestamp_ms, kind,
+                        sender_nick, sender_user, sender_host, sender_account, sender_prefixes,
+                        content, tags_json, is_highlight, is_echo, redacted, redacted_reason
+                 FROM messages
+                 ORDER BY rowid_pk ASC",
+            )?;
+            let mut dst_msg = tx.prepare(
+                "INSERT OR IGNORE INTO messages (
+                    id, server_id, buffer_name, msgid, reply_to_msgid, timestamp_ms, kind,
+                    sender_nick, sender_user, sender_host, sender_account, sender_prefixes,
+                    content, tags_json, is_highlight, is_echo, redacted, redacted_reason
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            )?;
+            let rows = src_msg.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, i64>(14)?,
+                    row.get::<_, i64>(15)?,
+                    row.get::<_, i64>(16)?,
+                    row.get::<_, Option<String>>(17)?,
+                ))
+            })?;
+            for item in rows {
+                let r = item?;
+                let changed = dst_msg.execute(params![
+                    r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11, r.12, r.13,
+                    r.14, r.15, r.16, r.17,
+                ])?;
+                if changed > 0 {
+                    report.messages_imported += 1;
+                }
+            }
+        }
+
+        // Import reactions
+        if let Ok(mut src_rx) = src.prepare(
+            "SELECT server_id, target_msgid, sender_nick, emoji, timestamp_ms
+             FROM message_reactions",
+        ) {
+            let mut dst_rx = tx.prepare(
+                "INSERT OR IGNORE INTO message_reactions (server_id, target_msgid, sender_nick, emoji, timestamp_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let rows = src_rx.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+            for item in rows {
+                let (srv_id, target_msgid, sender, emoji, ts) = item?;
+                if dst_rx.execute(params![srv_id, target_msgid, sender, emoji, ts])? > 0 {
+                    report.reactions_imported += 1;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(report)
+    }
+
     /// Inserts a batch of messages within a single SQLite transaction for burst efficiency.
     pub fn insert_messages_batch(&self, messages: &[StoredMessage]) -> Result<(), StorageError> {
         if messages.is_empty() {
@@ -547,10 +981,39 @@ impl Storage {
         limit: usize,
         before_ts_ms: Option<i64>,
     ) -> Result<Vec<StoredMessage>, StorageError> {
+        self.load_recent_messages_before(server_id, buffer_name, limit, before_ts_ms, None)
+    }
+
+    /// Loads messages older than `(before_ts_ms, before_id)` in chronological ascending order.
+    /// Using `before_id` prevents skipping messages that share an identical millisecond timestamp.
+    pub fn load_recent_messages_before(
+        &self,
+        server_id: &str,
+        buffer_name: &str,
+        limit: usize,
+        before_ts_ms: Option<i64>,
+        before_id: Option<&str>,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::Poisoned)?;
         let limit_i64 = limit.min(5000) as i64;
-        let sql = match before_ts_ms {
-            Some(_) => {
+        let sql = match (before_ts_ms, before_id) {
+            (Some(_), Some(_)) => {
+                "SELECT id, server_id, buffer_name, msgid, reply_to_msgid, timestamp_ms, kind,
+                        sender_nick, sender_user, sender_host, sender_account, sender_prefixes,
+                        content, tags_json, is_highlight, is_echo, redacted, redacted_reason
+                 FROM messages
+                 WHERE server_id = ?1 AND buffer_name = ?2
+                   AND (
+                     timestamp_ms < ?3
+                     OR (
+                       timestamp_ms = ?3
+                       AND rowid_pk < COALESCE((SELECT rowid_pk FROM messages WHERE id = ?4 LIMIT 1), 0)
+                     )
+                   )
+                 ORDER BY timestamp_ms DESC, rowid_pk DESC
+                 LIMIT ?5"
+            }
+            (Some(_), None) => {
                 "SELECT id, server_id, buffer_name, msgid, reply_to_msgid, timestamp_ms, kind,
                         sender_nick, sender_user, sender_host, sender_account, sender_prefixes,
                         content, tags_json, is_highlight, is_echo, redacted, redacted_reason
@@ -559,7 +1022,7 @@ impl Storage {
                  ORDER BY timestamp_ms DESC, rowid_pk DESC
                  LIMIT ?4"
             }
-            None => {
+            (None, _) => {
                 "SELECT id, server_id, buffer_name, msgid, reply_to_msgid, timestamp_ms, kind,
                         sender_nick, sender_user, sender_host, sender_account, sender_prefixes,
                         content, tags_json, is_highlight, is_echo, redacted, redacted_reason
@@ -597,15 +1060,25 @@ impl Storage {
         };
 
         let mut list = Vec::new();
-        if let Some(before) = before_ts_ms {
-            let rows = stmt.query_map(params![server_id, buffer_name, before, limit_i64], map_row)?;
-            for item in rows {
-                list.push(item?);
+        match (before_ts_ms, before_id) {
+            (Some(before), Some(bid)) => {
+                let rows =
+                    stmt.query_map(params![server_id, buffer_name, before, bid, limit_i64], map_row)?;
+                for item in rows {
+                    list.push(item?);
+                }
             }
-        } else {
-            let rows = stmt.query_map(params![server_id, buffer_name, limit_i64], map_row)?;
-            for item in rows {
-                list.push(item?);
+            (Some(before), None) => {
+                let rows = stmt.query_map(params![server_id, buffer_name, before, limit_i64], map_row)?;
+                for item in rows {
+                    list.push(item?);
+                }
+            }
+            (None, _) => {
+                let rows = stmt.query_map(params![server_id, buffer_name, limit_i64], map_row)?;
+                for item in rows {
+                    list.push(item?);
+                }
             }
         }
 

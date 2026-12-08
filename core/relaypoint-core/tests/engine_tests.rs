@@ -336,6 +336,7 @@ fn auto_auth_libera_sasl_fallback_pass_redaction_and_preferences() {
             default_nick: "libnick".to_string(),
             skip_default_seed: true,
             disable_os_vault: true,
+            ..Default::default()
         },
         None,
         std::ptr::null_mut(),
@@ -441,6 +442,7 @@ fn auto_auth_libera_sasl_fallback_pass_redaction_and_preferences() {
             default_nick: "libnick".to_string(),
             skip_default_seed: true,
             disable_os_vault: true,
+            ..Default::default()
         },
         None,
         std::ptr::null_mut(),
@@ -463,6 +465,7 @@ fn nickserv_fallback_identifies_on_001_and_redacts_raw_log() {
             default_nick: "alex".to_string(),
             skip_default_seed: true,
             disable_os_vault: true,
+            ..Default::default()
         },
         None,
         std::ptr::null_mut(),

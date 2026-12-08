@@ -101,6 +101,35 @@ public sealed unsafe class RelaypointEngineClient : IDisposable
             : JsonSerializer.Deserialize<List<HistorySearchHit>>(json) ?? new List<HistorySearchHit>();
     }
 
+    public BufferHistoryPage LoadBufferHistory(BufferHistoryQuery query)
+    {
+        ThrowIfDisposed();
+        string payload = JsonSerializer.Serialize(query);
+        string? json = ReadAndFree(NativeMethods.rp_engine_load_buffer_history(_handle, payload));
+        return string.IsNullOrEmpty(json)
+            ? new BufferHistoryPage(query.ServerId, query.BufferName, new List<ChatMessage>(), false)
+            : JsonSerializer.Deserialize<BufferHistoryPage>(json)
+                ?? new BufferHistoryPage(query.ServerId, query.BufferName, new List<ChatMessage>(), false);
+    }
+
+    public RemoteStatusSnapshot? GetRemoteStatus()
+    {
+        ThrowIfDisposed();
+        string? json = ReadAndFree(NativeMethods.rp_engine_remote_status(_handle));
+        if (string.IsNullOrEmpty(json) || json == "null") return null;
+        return JsonSerializer.Deserialize<RemoteStatusSnapshot>(json);
+    }
+
+    public static RemoteTestResult TestRemoteConnection(RemoteConfig config)
+    {
+        string payload = JsonSerializer.Serialize(config);
+        string? json = ReadAndFree(NativeMethods.rp_test_remote_connection(payload));
+        return string.IsNullOrEmpty(json)
+            ? new RemoteTestResult(false, "Null FFI response", null, null, null, null, null)
+            : JsonSerializer.Deserialize<RemoteTestResult>(json)
+                ?? new RemoteTestResult(false, "Decode error", null, null, null, null, null);
+    }
+
     private static string? ReadAndFree(byte* ptr)
     {
         if (ptr == null) return null;

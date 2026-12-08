@@ -1,13 +1,15 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use chrono::Utc;
 use relaypoint_irc::{AuthMethod, IrcMessage, SaslMechanism};
 use relaypoint_storage::{
-    open_secret_store, sasl_secret_account, server_pass_secret_account, HistoryQuery,
+    open_secret_store_for_path, sasl_secret_account, server_pass_secret_account, HistoryQuery,
     HistorySearchHit, SecretStore, Storage, StoredMessage, StoredReaction, StoredServerConfig,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
 use crate::connection::{
@@ -15,9 +17,9 @@ use crate::connection::{
     ServerRuntime, STATUS_BUFFER,
 };
 use crate::models::{
-    BufferKind, ChatMessage, DispatchResult, EngineCommand, EngineConfig, EngineEvent,
-    EngineSnapshot, MessageKind, RawIrcEntry, ReactionSummary, ServerConfig,
-    ServerInspectorSnapshot,
+    BufferHistoryPage, BufferHistoryQuery, BufferKind, ChatMessage, DispatchResult, EngineCommand,
+    EngineConfig, EngineEvent, EngineSnapshot, MessageKind, RawIrcEntry, ReactionSummary,
+    ServerConfig, ServerInspectorSnapshot,
 };
 
 pub type WakeCallbackFn = unsafe extern "C" fn(*mut std::ffi::c_void);
@@ -40,6 +42,7 @@ impl WakeTarget {
 }
 
 const PREFS_KEY_USER: &str = "user_preferences";
+const EVENT_RING_CAP: usize = 8_192;
 
 struct SharedState {
     storage: Storage,
@@ -50,6 +53,10 @@ struct SharedState {
     servers: RwLock<HashMap<String, Arc<Mutex<ServerRuntime>>>>,
     server_order: RwLock<Vec<String>>,
     outbox: Mutex<VecDeque<EngineEvent>>,
+    next_event_seq: AtomicU64,
+    event_ring: Mutex<VecDeque<(u64, EngineEvent)>>,
+    event_tx: broadcast::Sender<(u64, EngineEvent)>,
+    client_active_buffers: RwLock<HashMap<String, (String, String)>>,
     wake: WakeTarget,
 }
 
@@ -61,10 +68,47 @@ impl SharedState {
             &self.os_secrets
         }
     }
+
+    fn recompute_active_buffers(&self) {
+        let active: HashSet<(String, String)> = {
+            let guard = self.client_active_buffers.read().unwrap();
+            guard
+                .values()
+                .map(|(s, b)| (s.clone(), b.to_ascii_lowercase()))
+                .collect()
+        };
+        let servers = self.servers.read().unwrap();
+        for (srv_id, arc) in servers.iter() {
+            let mut rt = arc.lock().unwrap();
+            for buf in rt.buffers.values_mut() {
+                buf.active_buffer = active.contains(&(srv_id.clone(), buf.name.to_ascii_lowercase()));
+            }
+        }
+    }
 }
 
 impl EngineSink for SharedState {
     fn emit(&self, event: EngineEvent) {
+        let is_replayable = !matches!(
+            event,
+            EngineEvent::RawLine { .. } | EngineEvent::NotificationTriggered { .. }
+        );
+        let _seq = {
+            let mut ring = self.event_ring.lock().unwrap();
+            let s = if is_replayable {
+                let next = self.next_event_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                if ring.len() >= EVENT_RING_CAP {
+                    ring.pop_front();
+                }
+                ring.push_back((next, event.clone()));
+                next
+            } else {
+                0
+            };
+            let _ = self.event_tx.send((s, event.clone()));
+            s
+        };
+
         let should_wake = {
             let mut q = self.outbox.lock().unwrap();
             if q.len() >= 16_384 {
@@ -145,10 +189,11 @@ impl RelaypointEngine {
         let use_os_vault = db_path != ":memory:"
             && !config.disable_os_vault
             && std::env::var_os("RELAYPOINT_DISABLE_KEYCHAIN").is_none();
-        let os_secrets = open_secret_store(use_os_vault);
-        let mock_secrets = open_secret_store(false);
+        let os_secrets = open_secret_store_for_path(use_os_vault, &db_path);
+        let mock_secrets = open_secret_store_for_path(false, ":memory:");
 
         let (db_tx, mut db_rx) = mpsc::unbounded_channel::<DbWriteOp>();
+        let (event_tx, _) = broadcast::channel::<(u64, EngineEvent)>(4_096);
         let shared = Arc::new(SharedState {
             storage,
             os_secrets,
@@ -158,6 +203,10 @@ impl RelaypointEngine {
             servers: RwLock::new(HashMap::new()),
             server_order: RwLock::new(Vec::new()),
             outbox: Mutex::new(VecDeque::new()),
+            next_event_seq: AtomicU64::new(0),
+            event_ring: Mutex::new(VecDeque::new()),
+            event_tx,
+            client_active_buffers: RwLock::new(HashMap::new()),
             wake: WakeTarget {
                 cb: wake_cb,
                 user_data: user_data as usize,
@@ -191,6 +240,19 @@ impl RelaypointEngine {
                             }
                             Some(DbWriteOp::Reaction { server_id, target_msgid, sender_nick, emoji, timestamp_ms }) => {
                                 let _ = writer_shared.storage.add_reaction(&server_id, &target_msgid, &sender_nick, &emoji, timestamp_ms);
+                            }
+                            Some(DbWriteOp::MarkRead { server_id, buffer_name, last_read_ts }) => {
+                                let _ = writer_shared.storage.update_last_read_ts(&server_id, &buffer_name, last_read_ts);
+                            }
+                            Some(DbWriteOp::EnsureUnreadBaseline { server_id, buffer_name }) => {
+                                let _ = writer_shared.storage.ensure_unread_baseline(&server_id, &buffer_name);
+                            }
+                            Some(DbWriteOp::Flush(tx)) => {
+                                if !pending_msgs.is_empty() {
+                                    let batch = std::mem::take(&mut pending_msgs);
+                                    let _ = writer_shared.storage.insert_messages_batch(&batch);
+                                }
+                                let _ = tx.send(());
                             }
                             None => {
                                 if !pending_msgs.is_empty() {
@@ -387,7 +449,12 @@ impl RelaypointEngine {
             .to_string();
         let mut rt = ServerRuntime::new(config.clone(), secret_backend);
 
-        // Hydrate recent persisted buffers & history from SQLite
+        // Hydrate recent persisted buffers, reply previews, pagination markers & unread counts from SQLite
+        let unread_counts = self
+            .shared
+            .storage
+            .load_unread_counts(&id)
+            .unwrap_or_default();
         if let Ok(buf_names) = self.shared.storage.list_server_buffers(&id) {
             for bname in buf_names {
                 let kind = if bname == STATUS_BUFFER {
@@ -402,6 +469,20 @@ impl RelaypointEngine {
                     .storage
                     .load_recent_messages(&id, &bname, 200, None)
                 {
+                    let has_more = msgs
+                        .first()
+                        .and_then(|oldest| {
+                            self.shared
+                                .storage
+                                .has_messages_before_cursor(
+                                    &id,
+                                    &bname,
+                                    oldest.timestamp_ms,
+                                    Some(&oldest.id),
+                                )
+                                .ok()
+                        })
+                        .unwrap_or(false);
                     let msgids: Vec<String> =
                         msgs.iter().filter_map(|m| m.msgid.clone()).collect();
                     let reactions_map = self
@@ -411,19 +492,41 @@ impl RelaypointEngine {
                         .unwrap_or_default();
 
                     let mut hydrated = Vec::with_capacity(msgs.len());
-                    let mut reply_entries = Vec::new();
                     for sm in msgs {
-                        let chat = hydrate_chat_message(sm, &reactions_map);
+                        let mut chat = hydrate_chat_message(sm, &reactions_map);
+                        if let Some(reply_to) = chat.reply_to_msgid.as_deref() {
+                            if let Some((rn, rc)) = rt
+                                .msgid_lookup
+                                .get(reply_to)
+                                .cloned()
+                                .or_else(|| {
+                                    self.shared
+                                        .storage
+                                        .find_by_msgid(&id, reply_to)
+                                        .ok()
+                                        .flatten()
+                                })
+                            {
+                                chat.reply_preview_nick = Some(rn);
+                                chat.reply_preview_text = Some(rc);
+                            }
+                        }
                         if let Some(mid) = &chat.msgid {
-                            reply_entries
-                                .push((mid.clone(), (chat.sender_nick.clone(), chat.content.clone())));
+                            rt.msgid_lookup.insert(
+                                mid.clone(),
+                                (chat.sender_nick.clone(), chat.content.clone()),
+                            );
                         }
                         hydrated.push(chat);
                     }
-                    for (mid, pair) in reply_entries {
-                        rt.msgid_lookup.insert(mid, pair);
-                    }
                     let (buf, _) = rt.ensure_buffer(&bname, kind);
+                    buf.has_more_history = has_more;
+                    if let Some(&(unread, mentions)) =
+                        unread_counts.get(&bname.to_ascii_lowercase())
+                    {
+                        buf.unread_count = unread;
+                        buf.mention_count = mentions;
+                    }
                     for chat in hydrated {
                         buf.push_message(chat);
                     }
@@ -441,6 +544,10 @@ impl RelaypointEngine {
     }
 
     pub fn dispatch(&self, cmd: EngineCommand) -> DispatchResult {
+        self.dispatch_from_client("local", cmd)
+    }
+
+    pub fn dispatch_from_client(&self, client_id: &str, cmd: EngineCommand) -> DispatchResult {
         match cmd {
             EngineCommand::AddServer { mut config } => {
                 if config.id.trim().is_empty() {
@@ -602,14 +709,34 @@ impl RelaypointEngine {
                 buffer_name,
             } => {
                 if let Some(arc) = self.get_server(&server_id) {
-                    let mut rt = arc.lock().unwrap();
-                    for buf in rt.buffers.values_mut() {
-                        buf.active_buffer = buf.name.eq_ignore_ascii_case(&buffer_name);
-                        if buf.active_buffer {
-                            buf.unread_count = 0;
-                            buf.mention_count = 0;
-                        }
+                    {
+                        let mut active = self.shared.client_active_buffers.write().unwrap();
+                        active.insert(
+                            client_id.to_string(),
+                            (server_id.clone(), buffer_name.clone()),
+                        );
                     }
+                    let latest_ts = {
+                        let mut rt = arc.lock().unwrap();
+                        let mut max_ts = Utc::now().timestamp_millis();
+                        for buf in rt.buffers.values_mut() {
+                            if buf.name.eq_ignore_ascii_case(&buffer_name) {
+                                buf.active_buffer = true;
+                                buf.unread_count = 0;
+                                buf.mention_count = 0;
+                                if let Some(last) = buf.messages.back() {
+                                    max_ts = max_ts.max(last.timestamp_ms);
+                                }
+                            }
+                        }
+                        max_ts
+                    };
+                    self.shared.recompute_active_buffers();
+                    self.shared.write_db(DbWriteOp::MarkRead {
+                        server_id: server_id.clone(),
+                        buffer_name: buffer_name.clone(),
+                        last_read_ts: latest_ts,
+                    });
                     self.shared.emit(EngineEvent::UnreadUpdated {
                         server_id: server_id.clone(),
                         buffer_name,
@@ -799,6 +926,13 @@ impl RelaypointEngine {
                     },
                 }
             }
+            EngineCommand::ReconnectRemote | EngineCommand::SetRawLogSubscription { .. } => {
+                DispatchResult {
+                    ok: true,
+                    error: None,
+                    server_id: None,
+                }
+            }
         }
     }
 
@@ -876,12 +1010,16 @@ impl RelaypointEngine {
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
+        self.snapshot_bounded(usize::MAX)
+    }
+
+    pub fn snapshot_bounded(&self, max_messages_per_buffer: usize) -> EngineSnapshot {
         let order = self.shared.server_order.read().unwrap().clone();
         let map = self.shared.servers.read().unwrap();
         let servers = order
             .iter()
             .filter_map(|id| map.get(id))
-            .map(|arc| arc.lock().unwrap().to_snapshot())
+            .map(|arc| arc.lock().unwrap().to_snapshot_bounded(max_messages_per_buffer))
             .collect();
         let preferences_json = self
             .shared
@@ -894,6 +1032,145 @@ impl RelaypointEngine {
             version: env!("CARGO_PKG_VERSION").to_string(),
             preferences_json,
         }
+    }
+
+    pub fn subscribe_events(&self) -> (u64, broadcast::Receiver<(u64, EngineEvent)>) {
+        let _ring_guard = self.shared.event_ring.lock().unwrap();
+        let seq = self.shared.next_event_seq.load(Ordering::SeqCst);
+        let rx = self.shared.event_tx.subscribe();
+        (seq, rx)
+    }
+
+    pub fn events_since(&self, last_seq: u64) -> Option<Vec<(u64, EngineEvent)>> {
+        let ring = self.shared.event_ring.lock().unwrap();
+        let current = self.shared.next_event_seq.load(Ordering::SeqCst);
+        if last_seq > current {
+            return None;
+        }
+        if last_seq == current {
+            return Some(Vec::new());
+        }
+        let front = ring.front()?;
+        if front.0 > last_seq + 1 {
+            return None;
+        }
+        Some(
+            ring.iter()
+                .filter(|(seq, _)| *seq > last_seq)
+                .cloned()
+                .collect(),
+        )
+    }
+
+    pub fn set_client_active_buffer(&self, client_id: &str, active: Option<(String, String)>) {
+        {
+            let mut guard = self.shared.client_active_buffers.write().unwrap();
+            match active {
+                Some(pair) => {
+                    guard.insert(client_id.to_string(), pair);
+                }
+                None => {
+                    guard.remove(client_id);
+                }
+            }
+        }
+        self.shared.recompute_active_buffers();
+    }
+
+    pub fn remove_client_active_buffer(&self, client_id: &str) {
+        self.set_client_active_buffer(client_id, None);
+    }
+
+    pub fn set_auto_away(&self, away_message: Option<&str>) {
+        let map = self.shared.servers.read().unwrap().clone();
+        for arc in map.values() {
+            let tx = arc.lock().unwrap().conn_tx.clone();
+            if let Some(tx) = tx {
+                let _ = tx.send(ConnectionControl::SetAutoAway(
+                    away_message.map(str::to_string),
+                ));
+            }
+        }
+    }
+
+    pub fn load_buffer_history(&self, query: &BufferHistoryQuery) -> BufferHistoryPage {
+        let limit = query.limit.unwrap_or(100).clamp(1, 500) as usize;
+        let Ok(mut msgs) = self.shared.storage.load_recent_messages_before(
+            &query.server_id,
+            &query.buffer_name,
+            limit + 1,
+            query.before_ts_ms,
+            query.before_id.as_deref(),
+        ) else {
+            return BufferHistoryPage {
+                server_id: query.server_id.clone(),
+                buffer_name: query.buffer_name.clone(),
+                messages: Vec::new(),
+                has_more: false,
+            };
+        };
+
+        let has_more = msgs.len() > limit;
+        if has_more {
+            msgs = msgs.split_off(msgs.len() - limit);
+        }
+
+        let msgids: Vec<String> = msgs.iter().filter_map(|m| m.msgid.clone()).collect();
+        let reactions_map = self
+            .shared
+            .storage
+            .load_reactions_for_msgids(&query.server_id, &msgids)
+            .unwrap_or_default();
+
+        let mut in_page_lookup: HashMap<String, (String, String)> = HashMap::new();
+        let mut hydrated = Vec::with_capacity(msgs.len());
+        for sm in msgs {
+            let mut chat = hydrate_chat_message(sm, &reactions_map);
+            if let Some(reply_to) = chat.reply_to_msgid.as_deref() {
+                if let Some((rn, rc)) = in_page_lookup.get(reply_to).cloned().or_else(|| {
+                    self.shared
+                        .storage
+                        .find_by_msgid(&query.server_id, reply_to)
+                        .ok()
+                        .flatten()
+                }) {
+                    chat.reply_preview_nick = Some(rn);
+                    chat.reply_preview_text = Some(rc);
+                }
+            }
+            if let Some(mid) = &chat.msgid {
+                in_page_lookup.insert(
+                    mid.clone(),
+                    (chat.sender_nick.clone(), chat.content.clone()),
+                );
+            }
+            hydrated.push(chat);
+        }
+
+        BufferHistoryPage {
+            server_id: query.server_id.clone(),
+            buffer_name: query.buffer_name.clone(),
+            messages: hydrated,
+            has_more,
+        }
+    }
+
+    /// Gracefully disconnects all IRC connections and flushes pending SQLite writes.
+    pub fn shutdown(&self) {
+        let map = self.shared.servers.read().unwrap().clone();
+        for arc in map.values() {
+            let tx = {
+                let mut rt = arc.lock().unwrap();
+                rt.user_disconnected = true;
+                rt.conn_tx.take()
+            };
+            if let Some(tx) = tx {
+                let _ = tx.send(ConnectionControl::Disconnect(Some("Relaypoint daemon shutting down".into())));
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _ = self.shared.db_tx.send(DbWriteOp::Flush(tx));
+        let _ = rx.recv_timeout(Duration::from_secs(3));
     }
 
     pub fn server_inspector(&self, server_id: &str) -> Option<ServerInspectorSnapshot> {
@@ -930,6 +1207,9 @@ impl Drop for RelaypointEngine {
                 let _ = tx.send(ConnectionControl::Disconnect(Some("Relaypoint closing".into())));
             }
         }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _ = self.shared.db_tx.send(DbWriteOp::Flush(tx));
+        let _ = rx.recv_timeout(Duration::from_millis(500));
     }
 }
 
