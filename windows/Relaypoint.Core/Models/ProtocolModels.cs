@@ -2,11 +2,21 @@ using System.Text.Json.Serialization;
 
 namespace Relaypoint.Core.Models;
 
+public sealed record RemoteConfig(
+    [property: JsonPropertyName("url")] string Url,
+    [property: JsonPropertyName("authToken")] string AuthToken,
+    [property: JsonPropertyName("verifyTls")] bool VerifyTls = true,
+    [property: JsonPropertyName("certFingerprintSha256")] string? CertFingerprintSha256 = null,
+    [property: JsonPropertyName("allowInsecureWs")] bool AllowInsecureWs = false,
+    [property: JsonPropertyName("clientName")] string? ClientName = null
+);
+
 public sealed record EngineConfig(
     [property: JsonPropertyName("dbPath")] string DbPath,
     [property: JsonPropertyName("defaultNick")] string DefaultNick = "relayuser",
     [property: JsonPropertyName("skipDefaultSeed")] bool SkipDefaultSeed = false,
-    [property: JsonPropertyName("disableOsVault")] bool DisableOsVault = false
+    [property: JsonPropertyName("disableOsVault")] bool DisableOsVault = false,
+    [property: JsonPropertyName("remote")] RemoteConfig? Remote = null
 );
 
 public sealed record ServerConfig(
@@ -88,7 +98,8 @@ public sealed record BufferSnapshot(
     [property: JsonPropertyName("members")] List<MemberInfo> Members,
     [property: JsonPropertyName("messages")] List<ChatMessage> Messages,
     [property: JsonPropertyName("joined")] bool Joined,
-    [property: JsonPropertyName("channelModes")] string? ChannelModes = null
+    [property: JsonPropertyName("channelModes")] string? ChannelModes = null,
+    [property: JsonPropertyName("hasMoreHistory")] bool HasMoreHistory = false
 );
 
 public sealed record RawIrcEntry(
@@ -209,4 +220,41 @@ public sealed record HistorySearchHit(
     [property: JsonPropertyName("kind")] string Kind,
     [property: JsonPropertyName("senderNick")] string SenderNick,
     [property: JsonPropertyName("content")] string Content
+);
+
+public sealed record BufferHistoryQuery(
+    [property: JsonPropertyName("serverId")] string ServerId,
+    [property: JsonPropertyName("bufferName")] string BufferName,
+    [property: JsonPropertyName("beforeTsMs")] long? BeforeTsMs = null,
+    [property: JsonPropertyName("beforeId")] string? BeforeId = null,
+    [property: JsonPropertyName("limit")] uint? Limit = 100
+);
+
+public sealed record BufferHistoryPage(
+    [property: JsonPropertyName("serverId")] string ServerId,
+    [property: JsonPropertyName("bufferName")] string BufferName,
+    [property: JsonPropertyName("messages")] List<ChatMessage> Messages,
+    [property: JsonPropertyName("hasMore")] bool HasMore
+);
+
+public sealed record RemoteStatusSnapshot(
+    [property: JsonPropertyName("state")] string State,
+    [property: JsonPropertyName("url")] string Url,
+    [property: JsonPropertyName("rttMs")] ulong? RttMs,
+    [property: JsonPropertyName("daemonVersion")] string? DaemonVersion,
+    [property: JsonPropertyName("connectedClients")] uint? ConnectedClients,
+    [property: JsonPropertyName("lastError")] string? LastError,
+    [property: JsonPropertyName("tlsVerified")] bool? TlsVerified,
+    [property: JsonPropertyName("observedFingerprint")] string? ObservedFingerprint,
+    [property: JsonPropertyName("lastSyncMs")] long? LastSyncMs
+);
+
+public sealed record RemoteTestResult(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("error")] string? Error,
+    [property: JsonPropertyName("daemonVersion")] string? DaemonVersion,
+    [property: JsonPropertyName("rttMs")] ulong? RttMs,
+    [property: JsonPropertyName("tlsVerified")] bool? TlsVerified,
+    [property: JsonPropertyName("observedFingerprint")] string? ObservedFingerprint,
+    [property: JsonPropertyName("serverCount")] nuint? ServerCount
 );

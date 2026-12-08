@@ -1,0 +1,30 @@
+[Unit]
+Description=Relaypoint IRCv3 Session & History Daemon
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=relaypoint
+ConfigurationDirectory=relaypoint
+Environment=RELAYPOINT_CONFIG=/etc/relaypoint/config.toml
+Environment=RUST_LOG=info
+ExecStart=/usr/bin/relaypointd run --config /etc/relaypoint/config.toml
+Restart=on-failure
+RestartSec=5s
+
+# Hardening
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

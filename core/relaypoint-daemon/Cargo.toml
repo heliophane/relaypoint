@@ -1,0 +1,34 @@
+[package]
+name = "relaypoint-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless IRCv3 session & persistent history daemon for Relaypoint"
+
+[[bin]]
+name = "relaypointd"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+relaypoint-core = { path = "../relaypoint-core" }
+relaypoint-remote = { path = "../relaypoint-remote" }
+relaypoint-storage = { path = "../relaypoint-storage" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[package.metadata.deb]
+maintainer = "Relaypoint Contributors"
+section = "net"
+priority = "optional"
+depends = "$auto, ca-certificates"
+assets = [
+    ["target/release/relaypointd", "usr/bin/", "755"],
+    ["deploy/debian/relaypointd.service", "lib/systemd/system/", "644"],
+    ["deploy/debian/config.toml.example", "etc/relaypoint/", "644"],
+]

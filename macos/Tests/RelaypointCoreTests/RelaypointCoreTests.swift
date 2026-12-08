@@ -210,4 +210,169 @@ struct RelaypointCoreTests {
         )
         #expect(reopened.preferences.highlightKeywords == ["deploy", "libera"])
     }
+
+    @Test
+    func sessionProfileStoreAndRemoteDtos() throws {
+        let suiteName = "relaypoint.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        let store = SessionProfileStore(defaults: defaults, useKeychain: false)
+        let defaultProfile = store.loadProfile()
+        #expect(defaultProfile.mode == .local)
+        #expect(store.buildRemoteConfig(from: defaultProfile) == nil)
+
+        var remoteProfile = SessionProfile(
+            mode: .remote,
+            remoteUrl: "wss://debian.tailnet.ts.net:8443/v1/ws",
+            verifyTls: true,
+            certFingerprintSha256: "AA:BB",
+            allowInsecureWs: false,
+            clientName: "TestMac"
+        )
+        store.saveProfile(remoteProfile)
+        store.saveToken("rp_test_bearer_token")
+        #expect(store.hasToken())
+        #expect(store.loadToken() == "rp_test_bearer_token")
+
+        let loaded = store.loadProfile()
+        #expect(loaded == remoteProfile)
+        let cfg = try #require(store.buildRemoteConfig(from: loaded))
+        #expect(cfg.url == "wss://debian.tailnet.ts.net:8443/v1/ws")
+        #expect(cfg.authToken == "rp_test_bearer_token")
+        #expect(cfg.certFingerprintSha256 == "AA:BB")
+
+        store.deleteToken()
+        #expect(!store.hasToken())
+        remoteProfile.mode = .local
+        store.saveProfile(remoteProfile)
+        #expect(store.loadProfile().mode == .local)
+
+        // BufferSnapshot backward-compatibility decode without hasMoreHistory
+        let legacyBufJson = """
+        {
+          "serverId": "srv-1",
+          "name": "#general",
+          "kind": "channel",
+          "topic": null,
+          "topicSetBy": null,
+          "unreadCount": 0,
+          "mentionCount": 0,
+          "members": [],
+          "messages": [],
+          "joined": true
+        }
+        """
+        let decodedBuf = try JSONDecoder().decode(BufferSnapshot.self, from: Data(legacyBufJson.utf8))
+        #expect(decodedBuf.hasMoreHistory == false)
+
+        // RemoteStatusChanged + SessionHydrated EngineEvent decoding
+        let statusEventJson = """
+        {
+          "type": "remoteStatusChanged",
+          "status": {
+            "state": "connected",
+            "url": "wss://box.ts.net:8443/v1/ws",
+            "rttMs": 14,
+            "daemonVersion": "0.1.0",
+            "connectedClients": 1,
+            "lastError": null,
+            "tlsVerified": true,
+            "observedFingerprint": null,
+            "lastSyncMs": 1700000000000
+          }
+        }
+        """
+        let statusEv = try JSONDecoder().decode(EngineEvent.self, from: Data(statusEventJson.utf8))
+        if case .remoteStatusChanged(let status) = statusEv {
+            #expect(status.state == .connected)
+            #expect(status.rttMs == 14)
+        } else {
+            Issue.record("Expected remoteStatusChanged")
+        }
+
+        let hydratedJson = """
+        {
+          "type": "sessionHydrated",
+          "snapshot": {
+            "servers": [],
+            "version": "0.1.0",
+            "preferencesJson": null
+          }
+        }
+        """
+        let hydratedEv = try JSONDecoder().decode(EngineEvent.self, from: Data(hydratedJson.utf8))
+        if case .sessionHydrated(let snap) = hydratedEv {
+            #expect(snap.version == "0.1.0")
+        } else {
+            Issue.record("Expected sessionHydrated")
+        }
+    }
+
+    @Test
+    @MainActor
+    func localBufferHistoryPagination() async throws {
+        let tempDbUrl = FileManager.default.temporaryDirectory
+            .appendingPathComponent("relaypoint-swift-hist-\(UUID().uuidString).sqlite3")
+        defer { try? FileManager.default.removeItem(at: tempDbUrl) }
+
+        func waitUntil(_ store: RelaypointStore, timeout: TimeInterval, _ predicate: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                store.drainPendingEvents()
+                if predicate() { return true }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            return false
+        }
+
+        do {
+            let store = try RelaypointStore(
+                dbPath: tempDbUrl.path,
+                defaultNick: "histuser",
+                disableOsVault: true
+            )
+            let connected = waitUntil(store, timeout: 5.0) {
+                store.servers.first(where: { $0.config.id == "loopback-lab" })?.phase == .connected
+                    && store.servers.first(where: { $0.config.id == "loopback-lab" })?.buffers.contains(where: { $0.name == "#relaypoint" && $0.joined }) == true
+            }
+            #expect(connected)
+
+            store.selectBuffer(serverId: "loopback-lab", bufferName: "#relaypoint")
+            store.triggerMockBurst(count: 250)
+            let burstPersisted = waitUntil(store, timeout: 5.0) {
+                !store.searchHistory(
+                    HistoryQueryDTO(query: "Burst #250", serverId: "loopback-lab", bufferName: "#relaypoint", limit: 5)
+                ).isEmpty
+            }
+            #expect(burstPersisted)
+        }
+
+        // Reopen DB: initial snapshot caps at 200 messages and advertises hasMoreHistory
+        let reopened = try RelaypointStore(
+            dbPath: tempDbUrl.path,
+            defaultNick: "histuser",
+            disableOsVault: true
+        )
+        let chan = try #require(
+            reopened.servers
+                .first(where: { $0.config.id == "loopback-lab" })?
+                .buffers
+                .first(where: { $0.name == "#relaypoint" })
+        )
+        let beforeCount = chan.messages.count
+        #expect(beforeCount >= 200 && beforeCount < 250)
+        #expect(chan.hasMoreHistory == true)
+
+        await reopened.loadOlderHistory(serverId: "loopback-lab", bufferName: "#relaypoint")
+        let updated = try #require(
+            reopened.servers
+                .first(where: { $0.config.id == "loopback-lab" })?
+                .buffers
+                .first(where: { $0.name == "#relaypoint" })
+        )
+        #expect(updated.messages.count > beforeCount)
+        #expect(Set(updated.messages.map(\.id)).count == updated.messages.count)
+        #expect(updated.messages.contains(where: { $0.content.contains("[Burst #1/250]") }))
+    }
 }

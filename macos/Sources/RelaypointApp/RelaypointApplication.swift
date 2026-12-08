@@ -17,7 +17,7 @@ struct RelaypointApplication: App {
     @NSApplicationDelegateAdaptor(RelaypointAppDelegate.self) private var appDelegate
     @LocalState private var store: RelaypointStore = {
         do {
-            return try RelaypointStore()
+            return try RelaypointStore(profileStore: SessionProfileStore.shared)
         } catch {
             fatalError("Failed to initialize RelaypointStore: \(error)")
         }

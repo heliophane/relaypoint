@@ -1,21 +1,63 @@
 import Foundation
 
+public enum SessionMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case local
+    case remote
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .local: return "Local (This Mac)"
+        case .remote: return "Remote Server (Tailscale / Debian)"
+        }
+    }
+}
+
+public struct RemoteConfig: Codable, Sendable, Equatable {
+    public var url: String
+    public var authToken: String
+    public var verifyTls: Bool
+    public var certFingerprintSha256: String?
+    public var allowInsecureWs: Bool
+    public var clientName: String?
+
+    public init(
+        url: String,
+        authToken: String,
+        verifyTls: Bool = true,
+        certFingerprintSha256: String? = nil,
+        allowInsecureWs: Bool = false,
+        clientName: String? = nil
+    ) {
+        self.url = url
+        self.authToken = authToken
+        self.verifyTls = verifyTls
+        self.certFingerprintSha256 = certFingerprintSha256
+        self.allowInsecureWs = allowInsecureWs
+        self.clientName = clientName
+    }
+}
+
 public struct EngineConfig: Codable, Sendable {
     public var dbPath: String
     public var defaultNick: String
     public var skipDefaultSeed: Bool
     public var disableOsVault: Bool
+    public var remote: RemoteConfig?
 
     public init(
         dbPath: String,
         defaultNick: String = "relayuser",
         skipDefaultSeed: Bool = false,
-        disableOsVault: Bool = false
+        disableOsVault: Bool = false,
+        remote: RemoteConfig? = nil
     ) {
         self.dbPath = dbPath
         self.defaultNick = defaultNick
         self.skipDefaultSeed = skipDefaultSeed
         self.disableOsVault = disableOsVault
+        self.remote = remote
     }
 }
 
@@ -244,6 +286,7 @@ public struct BufferSnapshot: Codable, Sendable, Identifiable {
     public var messages: [ChatMessage]
     public var joined: Bool
     public var channelModes: String
+    public var hasMoreHistory: Bool
 
     public init(
         serverId: String,
@@ -256,7 +299,8 @@ public struct BufferSnapshot: Codable, Sendable, Identifiable {
         members: [MemberInfo],
         messages: [ChatMessage],
         joined: Bool,
-        channelModes: String = ""
+        channelModes: String = "",
+        hasMoreHistory: Bool = false
     ) {
         self.serverId = serverId
         self.name = name
@@ -269,10 +313,11 @@ public struct BufferSnapshot: Codable, Sendable, Identifiable {
         self.messages = messages
         self.joined = joined
         self.channelModes = channelModes
+        self.hasMoreHistory = hasMoreHistory
     }
 
     private enum CodingKeys: String, CodingKey {
-        case serverId, name, kind, topic, topicSetBy, unreadCount, mentionCount, members, messages, joined, channelModes
+        case serverId, name, kind, topic, topicSetBy, unreadCount, mentionCount, members, messages, joined, channelModes, hasMoreHistory
     }
 
     public init(from decoder: Decoder) throws {
@@ -288,6 +333,7 @@ public struct BufferSnapshot: Codable, Sendable, Identifiable {
         messages = try c.decode([ChatMessage].self, forKey: .messages)
         joined = try c.decode(Bool.self, forKey: .joined)
         channelModes = try c.decodeIfPresent(String.self, forKey: .channelModes) ?? ""
+        hasMoreHistory = try c.decodeIfPresent(Bool.self, forKey: .hasMoreHistory) ?? false
     }
 }
 
@@ -435,6 +481,79 @@ public struct HistorySearchHit: Codable, Sendable, Identifiable, Hashable {
     public var content: String
 }
 
+public struct BufferHistoryQueryDTO: Codable, Sendable {
+    public var serverId: String
+    public var bufferName: String
+    public var beforeTsMs: Int64?
+    public var beforeId: String?
+    public var limit: UInt32?
+
+    public init(
+        serverId: String,
+        bufferName: String,
+        beforeTsMs: Int64? = nil,
+        beforeId: String? = nil,
+        limit: UInt32? = 100
+    ) {
+        self.serverId = serverId
+        self.bufferName = bufferName
+        self.beforeTsMs = beforeTsMs
+        self.beforeId = beforeId
+        self.limit = limit
+    }
+}
+
+public struct BufferHistoryPage: Codable, Sendable {
+    public var serverId: String
+    public var bufferName: String
+    public var messages: [ChatMessage]
+    public var hasMore: Bool
+}
+
+public enum RemoteConnectionState: String, Codable, Sendable {
+    case disconnected
+    case connecting
+    case authenticating
+    case connected
+    case reconnecting
+    case authFailed
+    case error
+
+    public var label: String {
+        switch self {
+        case .disconnected: return "Disconnected"
+        case .connecting: return "Connecting…"
+        case .authenticating: return "Authenticating…"
+        case .connected: return "Connected"
+        case .reconnecting: return "Reconnecting…"
+        case .authFailed: return "Auth Failed"
+        case .error: return "Error"
+        }
+    }
+}
+
+public struct RemoteStatusSnapshot: Codable, Sendable, Equatable {
+    public var state: RemoteConnectionState
+    public var url: String
+    public var rttMs: UInt64?
+    public var daemonVersion: String?
+    public var connectedClients: UInt32?
+    public var lastError: String?
+    public var tlsVerified: Bool?
+    public var observedFingerprint: String?
+    public var lastSyncMs: Int64?
+}
+
+public struct RemoteTestResult: Codable, Sendable {
+    public var ok: Bool
+    public var error: String?
+    public var daemonVersion: String?
+    public var rttMs: UInt64?
+    public var tlsVerified: Bool?
+    public var observedFingerprint: String?
+    public var serverCount: Int?
+}
+
 public struct IrcMessageDTO: Codable, Sendable {
     public enum PrefixDTO: Codable, Sendable {
         case server(String)
@@ -540,11 +659,13 @@ public enum EngineCommand: Encodable, Sendable {
     case clearRawLog(serverId: String)
     case savePreferences(preferencesJson: String)
     case setHighlightKeywords(keywords: [String])
+    case reconnectRemote
+    case setRawLogSubscription(enabled: Bool)
 
     private enum CodingKeys: String, CodingKey {
         case type, config, serverId, reason, bufferName, input, rawLine
         case replyToMsgid, text, targetMsgid, emoji, channel, key, nick, action
-        case preferencesJson, keywords
+        case preferencesJson, keywords, enabled
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -624,6 +745,11 @@ public enum EngineCommand: Encodable, Sendable {
         case .setHighlightKeywords(let keywords):
             try c.encode("setHighlightKeywords", forKey: .type)
             try c.encode(keywords, forKey: .keywords)
+        case .reconnectRemote:
+            try c.encode("reconnectRemote", forKey: .type)
+        case .setRawLogSubscription(let enabled):
+            try c.encode("setRawLogSubscription", forKey: .type)
+            try c.encode(enabled, forKey: .enabled)
         }
     }
 }
@@ -643,6 +769,8 @@ public enum EngineEvent: Decodable, Sendable {
     case serverUpdated(server: ServerSnapshot)
     case serverRemoved(serverId: String)
     case errorBanner(serverId: String?, message: String)
+    case sessionHydrated(snapshot: EngineSnapshot)
+    case remoteStatusChanged(status: RemoteStatusSnapshot)
 
     private enum CodingKeys: String, CodingKey {
         case type, serverId, phase, currentNick, isAway, error
@@ -650,6 +778,7 @@ public enum EngineEvent: Decodable, Sendable {
         case targetMsgid, senderNick, emoji, members
         case unreadCount, mentionCount, entry, inspector
         case serverName, preview, isDirectMessage, server
+        case snapshot, status
     }
 
     public init(from decoder: Decoder) throws {
@@ -727,6 +856,10 @@ public enum EngineEvent: Decodable, Sendable {
                 serverId: try c.decodeIfPresent(String.self, forKey: .serverId),
                 message: try c.decode(String.self, forKey: .message)
             )
+        case "sessionHydrated":
+            self = .sessionHydrated(snapshot: try c.decode(EngineSnapshot.self, forKey: .snapshot))
+        case "remoteStatusChanged":
+            self = .remoteStatusChanged(status: try c.decode(RemoteStatusSnapshot.self, forKey: .status))
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,

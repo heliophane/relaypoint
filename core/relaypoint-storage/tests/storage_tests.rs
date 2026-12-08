@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use relaypoint_irc::{AuthMethod, SaslMechanism};
 use relaypoint_storage::{
-    open_secret_store, sasl_secret_account, server_pass_secret_account, HistoryQuery,
-    MemorySecretStore, SecretStore, Storage, StoredChannelSettings, StoredMessage,
+    open_secret_store, sasl_secret_account, server_pass_secret_account, FileSecretStore,
+    HistoryQuery, MemorySecretStore, SecretStore, Storage, StoredChannelSettings, StoredMessage,
     StoredServerConfig,
 };
 
@@ -221,4 +221,167 @@ fn memory_secret_store_preferences_and_legacy_password_migration() {
     assert_eq!(list[0].sasl_password_ref.as_deref(), Some(sasl_key.as_str()));
     assert_eq!(list[0].auth_method, AuthMethod::NickServ);
     assert_eq!(list[0].nickserv_service, "AuthServ");
+}
+
+#[test]
+fn file_secret_store_persistence_permissions_and_tamper_detection() {
+    let dir = std::env::temp_dir().join(format!(
+        "rp-sec-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let key = sasl_secret_account("srv-file");
+    {
+        let store = FileSecretStore::new(&dir);
+        assert_eq!(store.backend_name(), "Encrypted File Vault");
+        assert_eq!(store.get_secret(&key).unwrap(), None);
+        store.set_secret(&key, "super-secret-sasl").unwrap();
+    }
+
+    // Reopen fresh instance against the same directory
+    let reopened = FileSecretStore::new(&dir);
+    assert_eq!(
+        reopened.get_secret(&key).unwrap().as_deref(),
+        Some("super-secret-sasl")
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let vault_mode = std::fs::metadata(dir.join("secrets.enc"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let key_mode = std::fs::metadata(dir.join("master.key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(vault_mode, 0o600);
+        assert_eq!(key_mode, 0o600);
+    }
+
+    // Delete removes entry
+    reopened.delete_secret(&key).unwrap();
+    assert_eq!(reopened.get_secret(&key).unwrap(), None);
+
+    // Tamper check
+    reopened.set_secret(&key, "integrity-check").unwrap();
+    let mut raw = std::fs::read(dir.join("secrets.enc")).unwrap();
+    let last = raw.len() - 1;
+    raw[last] ^= 0xFF;
+    std::fs::write(dir.join("secrets.enc"), &raw).unwrap();
+    assert!(reopened.get_secret(&key).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unread_persistence_pagination_probe_and_import_from_db() {
+    let dir = std::env::temp_dir().join(format!(
+        "rp-import-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src_path = dir.join("source.db");
+    let dst_path = dir.join("dest.db");
+
+    {
+        let src = Storage::open(&src_path).unwrap();
+        src.upsert_server(&sample_server("srv-1")).unwrap();
+        src.set_preference("user_preferences", r#"{"highlightKeywords":["alert"]}"#)
+            .unwrap();
+
+        let mut msg_hl = sample_message(
+            "m-2",
+            "srv-1",
+            "#ops",
+            Some("msgid-2"),
+            2_000,
+            "alice",
+            "alert: disk high",
+        );
+        msg_hl.is_highlight = true;
+
+        let mut msg_echo = sample_message(
+            "m-3",
+            "srv-1",
+            "#ops",
+            Some("msgid-3"),
+            3_000,
+            "alex",
+            "my own reply",
+        );
+        msg_echo.is_echo = true;
+
+        src.insert_messages_batch(&[
+            sample_message("m-1", "srv-1", "#ops", Some("msgid-1"), 1_000, "bob", "older msg"),
+            msg_hl,
+            msg_echo,
+            sample_message("m-4", "srv-1", "#legacy", Some("msgid-4"), 4_000, "bob", "legacy chan"),
+        ])
+        .unwrap();
+        src.add_reaction("srv-1", "msgid-2", "bob", "🔥", 2_500).unwrap();
+
+        // Mark #ops read at ts=1000 so m-2 (2000) is unread/mention, m-3 is echo (ignored)
+        src.update_last_read_ts("srv-1", "#ops", 1_000).unwrap();
+        // #newdm has baseline 0 -> incoming msg counts as unread
+        src.ensure_unread_baseline("srv-1", "bob").unwrap();
+        src.insert_messages_batch(&[sample_message(
+            "m-5",
+            "srv-1",
+            "bob",
+            Some("msgid-5"),
+            5_000,
+            "bob",
+            "dm ping",
+        )])
+        .unwrap();
+
+        assert!(src.has_messages_before("srv-1", "#ops", 2_000).unwrap());
+        assert!(!src.has_messages_before("srv-1", "#ops", 1_000).unwrap());
+
+        let unreads = src.load_unread_counts("srv-1").unwrap();
+        assert_eq!(unreads.get("#ops"), Some(&(1, 1)));
+        assert_eq!(unreads.get("bob"), Some(&(1, 0)));
+        assert_eq!(unreads.get("#legacy"), None);
+    }
+
+    let dst = Storage::open(&dst_path).unwrap();
+    let report = dst.import_from_db(&src_path, false).unwrap();
+    assert_eq!(report.servers_imported, 1);
+    assert_eq!(report.messages_imported, 5);
+    assert_eq!(report.reactions_imported, 1);
+    assert_eq!(report.channel_settings_imported, 2);
+    assert!(report.preferences_imported);
+    assert_eq!(report.servers_needing_credentials.len(), 1);
+
+    // Imported messages must be indexed in FTS5 and unreads preserved
+    let hits = dst
+        .search_messages(&HistoryQuery {
+            query: "disk high".into(),
+            server_id: Some("srv-1".into()),
+            buffer_name: Some("#ops".into()),
+            limit: Some(10),
+        })
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(dst.load_unread_counts("srv-1").unwrap().get("#ops"), Some(&(1, 1)));
+
+    // Imported server refs were cleared so stale OS keychain refs don't linger
+    let imported_srv = &dst.list_servers().unwrap()[0];
+    assert!(imported_srv.sasl_password_ref.is_none());
+    assert!(imported_srv.server_password_ref.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

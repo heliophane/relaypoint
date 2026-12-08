@@ -6,6 +6,27 @@ use relaypoint_storage::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Optional remote daemon connection settings passed inside `EngineConfig`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteConfig {
+    pub url: String,
+    #[serde(default)]
+    pub auth_token: String,
+    #[serde(default = "default_true")]
+    pub verify_tls: bool,
+    #[serde(default)]
+    pub cert_fingerprint_sha256: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_ws: bool,
+    #[serde(default)]
+    pub client_name: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Engine startup configuration passed as JSON to `rp_engine_create`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +38,8 @@ pub struct EngineConfig {
     pub skip_default_seed: bool,
     #[serde(default)]
     pub disable_os_vault: bool,
+    #[serde(default)]
+    pub remote: Option<RemoteConfig>,
 }
 
 fn default_nick_fallback() -> String {
@@ -281,6 +304,68 @@ pub struct BufferSnapshot {
     pub joined: bool,
     #[serde(default)]
     pub channel_modes: String,
+    #[serde(default)]
+    pub has_more_history: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BufferHistoryQuery {
+    pub server_id: String,
+    pub buffer_name: String,
+    #[serde(default)]
+    pub before_ts_ms: Option<i64>,
+    #[serde(default)]
+    pub before_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BufferHistoryPage {
+    pub server_id: String,
+    pub buffer_name: String,
+    pub messages: Vec<ChatMessage>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteConnectionState {
+    Disconnected,
+    Connecting,
+    Authenticating,
+    Connected,
+    Reconnecting,
+    AuthFailed,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteStatusSnapshot {
+    pub state: RemoteConnectionState,
+    pub url: String,
+    pub rtt_ms: Option<u64>,
+    pub daemon_version: Option<String>,
+    pub connected_clients: Option<u32>,
+    pub last_error: Option<String>,
+    pub tls_verified: Option<bool>,
+    pub observed_fingerprint: Option<String>,
+    pub last_sync_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTestResult {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub daemon_version: Option<String>,
+    pub rtt_ms: Option<u64>,
+    pub tls_verified: Option<bool>,
+    pub observed_fingerprint: Option<String>,
+    pub server_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,6 +567,10 @@ pub enum EngineCommand {
     SetHighlightKeywords {
         keywords: Vec<String>,
     },
+    ReconnectRemote,
+    SetRawLogSubscription {
+        enabled: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -554,6 +643,12 @@ pub enum EngineEvent {
     ErrorBanner {
         server_id: Option<String>,
         message: String,
+    },
+    SessionHydrated {
+        snapshot: EngineSnapshot,
+    },
+    RemoteStatusChanged {
+        status: RemoteStatusSnapshot,
     },
 }
 

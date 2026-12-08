@@ -1,5 +1,13 @@
 use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use rand::rngs::OsRng;
+use rand::RngCore;
 
 use crate::StorageError;
 
@@ -13,7 +21,7 @@ pub fn server_pass_secret_account(server_id: &str) -> String {
     format!("relaypoint:{server_id}:server_pass")
 }
 
-/// Pluggable credential vault interface (macOS Keychain, Windows Credential Manager, or in-memory).
+/// Pluggable credential vault interface (macOS Keychain, Windows Credential Manager, encrypted file vault, or in-memory).
 pub trait SecretStore: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn get_secret(&self, account_key: &str) -> Result<Option<String>, StorageError>;
@@ -24,24 +32,255 @@ pub trait SecretStore: Send + Sync {
 /// Opens the appropriate `SecretStore` for the current platform and storage mode.
 /// Ephemeral (`:memory:`) DBs and mock servers should pass `use_os_vault = false`.
 pub fn open_secret_store(use_os_vault: bool) -> Arc<dyn SecretStore> {
-    if !use_os_vault {
+    open_secret_store_for_path(use_os_vault, "")
+}
+
+/// Opens the appropriate `SecretStore`, anchoring Linux's encrypted file vault alongside `db_path`.
+pub fn open_secret_store_for_path(use_os_vault: bool, db_path: &str) -> Arc<dyn SecretStore> {
+    if !use_os_vault || db_path == ":memory:" {
         return Arc::new(MemorySecretStore::new());
     }
 
     #[cfg(target_os = "macos")]
     {
+        let _ = db_path;
         Arc::new(MacosKeychainStore)
     }
 
     #[cfg(target_os = "windows")]
     {
+        let _ = db_path;
         Arc::new(WindowsCredentialStore)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        Arc::new(MemorySecretStore::new())
+        let dir = std::env::var_os("RELAYPOINT_SECRETS_DIR")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| {
+                let p = Path::new(db_path);
+                match p.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                    _ => PathBuf::from("."),
+                }
+            });
+        Arc::new(FileSecretStore::new(dir))
     }
+}
+
+/// Encrypted on-disk secret store (`ChaCha20-Poly1305`) for Linux/headless daemons.
+#[derive(Debug)]
+pub struct FileSecretStore {
+    vault_path: PathBuf,
+    master_key_override: Option<PathBuf>,
+    io_lock: Mutex<()>,
+}
+
+impl FileSecretStore {
+    const MAGIC: &'static [u8; 6] = b"RPSEC1";
+    const NONCE_LEN: usize = 12;
+
+    pub fn new(dir: impl AsRef<Path>) -> Self {
+        Self {
+            vault_path: dir.as_ref().join("secrets.enc"),
+            master_key_override: None,
+            io_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn with_master_key_path(dir: impl AsRef<Path>, master_key_path: impl AsRef<Path>) -> Self {
+        Self {
+            vault_path: dir.as_ref().join("secrets.enc"),
+            master_key_override: Some(master_key_path.as_ref().to_path_buf()),
+            io_lock: Mutex::new(()),
+        }
+    }
+
+    fn vault_dir(&self) -> &Path {
+        self.vault_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    fn resolve_master_key_path(&self) -> PathBuf {
+        if let Some(ref explicit) = self.master_key_override {
+            return explicit.clone();
+        }
+        if let Some(env_path) = std::env::var_os("RELAYPOINT_MASTER_KEY_FILE") {
+            let p = PathBuf::from(env_path);
+            if !p.as_os_str().is_empty() {
+                return p;
+            }
+        }
+        if let Some(cred_dir) = std::env::var_os("CREDENTIALS_DIRECTORY") {
+            let candidate = PathBuf::from(cred_dir).join("master.key");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        self.vault_dir().join("master.key")
+    }
+
+    fn load_or_create_key(&self, create_if_missing: bool) -> Result<Option<[u8; 32]>, StorageError> {
+        let key_path = self.resolve_master_key_path();
+        if key_path.exists() {
+            let bytes = fs::read(&key_path)
+                .map_err(|e| StorageError::Secret(format!("failed reading master key {}: {e}", key_path.display())))?;
+            return parse_master_key(&bytes).map(Some);
+        }
+        if !create_if_missing {
+            return Ok(None);
+        }
+        if let Some(parent) = key_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| StorageError::Secret(format!("failed creating key dir {}: {e}", parent.display())))?;
+            }
+        }
+        let mut raw_key = [0u8; 32];
+        OsRng.fill_bytes(&mut raw_key);
+        let hex_line = format!("{}\n", hex::encode(raw_key));
+        write_private_atomic(&key_path, hex_line.as_bytes())?;
+        Ok(Some(raw_key))
+    }
+
+    fn load_entries(&self) -> Result<HashMap<String, String>, StorageError> {
+        if !self.vault_path.exists() {
+            return Ok(HashMap::new());
+        }
+        let key_bytes = self
+            .load_or_create_key(false)?
+            .ok_or_else(|| StorageError::Secret("missing master key for existing encrypted secret vault".into()))?;
+        let data = fs::read(&self.vault_path)
+            .map_err(|e| StorageError::Secret(format!("failed reading secret vault: {e}")))?;
+        if data.len() < Self::MAGIC.len() + Self::NONCE_LEN + 16 || &data[..6] != Self::MAGIC {
+            return Err(StorageError::Secret("corrupt or unsupported encrypted secret vault header".into()));
+        }
+        let nonce_slice = &data[6..6 + Self::NONCE_LEN];
+        let ciphertext = &data[6 + Self::NONCE_LEN..];
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key_bytes));
+        let plaintext = cipher
+            .decrypt(Nonce::from_slice(nonce_slice), ciphertext)
+            .map_err(|_| StorageError::Secret("failed decrypting secret vault (wrong key or tampered file)".into()))?;
+        let map: HashMap<String, String> = serde_json::from_slice(&plaintext)?;
+        Ok(map)
+    }
+
+    fn save_entries(&self, entries: &HashMap<String, String>) -> Result<(), StorageError> {
+        fs::create_dir_all(self.vault_dir())
+            .map_err(|e| StorageError::Secret(format!("failed creating vault dir: {e}")))?;
+        let key_bytes = self
+            .load_or_create_key(true)?
+            .ok_or_else(|| StorageError::Secret("failed provisioning master key".into()))?;
+        let plaintext = serde_json::to_vec(entries)?;
+        let mut nonce_bytes = [0u8; Self::NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key_bytes));
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_slice())
+            .map_err(|e| StorageError::Secret(format!("secret encryption failed: {e}")))?;
+
+        let mut payload = Vec::with_capacity(Self::MAGIC.len() + Self::NONCE_LEN + ciphertext.len());
+        payload.extend_from_slice(Self::MAGIC);
+        payload.extend_from_slice(&nonce_bytes);
+        payload.extend_from_slice(&ciphertext);
+        write_private_atomic(&self.vault_path, &payload)
+    }
+}
+
+impl SecretStore for FileSecretStore {
+    fn backend_name(&self) -> &'static str {
+        "Encrypted File Vault"
+    }
+
+    fn get_secret(&self, account_key: &str) -> Result<Option<String>, StorageError> {
+        let _guard = self.io_lock.lock().map_err(|_| StorageError::Poisoned)?;
+        let entries = self.load_entries()?;
+        Ok(entries.get(account_key).cloned())
+    }
+
+    fn set_secret(&self, account_key: &str, secret: &str) -> Result<(), StorageError> {
+        let _guard = self.io_lock.lock().map_err(|_| StorageError::Poisoned)?;
+        let mut entries = self.load_entries()?;
+        entries.insert(account_key.to_string(), secret.to_string());
+        self.save_entries(&entries)
+    }
+
+    fn delete_secret(&self, account_key: &str) -> Result<(), StorageError> {
+        let _guard = self.io_lock.lock().map_err(|_| StorageError::Poisoned)?;
+        if !self.vault_path.exists() {
+            return Ok(());
+        }
+        let mut entries = self.load_entries()?;
+        if entries.remove(account_key).is_some() {
+            self.save_entries(&entries)?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_master_key(raw: &[u8]) -> Result<[u8; 32], StorageError> {
+    if raw.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(raw);
+        return Ok(out);
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| StorageError::Secret("master key must be 32 raw bytes or 64 hex chars".into()))?
+        .trim();
+    let decoded = hex::decode(text)
+        .map_err(|e| StorageError::Secret(format!("invalid hex master key: {e}")))?;
+    if decoded.len() != 32 {
+        return Err(StorageError::Secret(format!(
+            "master key must decode to 32 bytes, got {}",
+            decoded.len()
+        )));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&decoded);
+    Ok(out)
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vault");
+    let mut rand_suffix = [0u8; 6];
+    OsRng.fill_bytes(&mut rand_suffix);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", hex::encode(rand_suffix)));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| StorageError::Secret(format!("failed creating temp vault file: {e}")))?;
+    if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StorageError::Secret(format!("failed writing vault file: {e}")));
+    }
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        StorageError::Secret(format!("failed committing vault file {}: {e}", path.display()))
+    })
 }
 
 /// Ephemeral in-memory credential store used by tests, `:memory:` DBs, and mock loopback servers.
