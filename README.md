@@ -1,104 +1,85 @@
 # Relaypoint
 
-A native, high-performance, multi-server IRC and IRCv3 client for **macOS** (Swift 6 / AppKit + SwiftUI) and **Windows** (WinUI 3 / .NET 8), powered by a shared Rust protocol, TLS, credential-vault, and SQLite FTS5 storage core — with an **optional 24/7 headless remote session daemon (`relaypointd`)** for persistent IRC connections and shared chat history over Tailscale.
+Relaypoint is a native macOS IRC and IRCv3 client for chatting across multiple networks. Run it locally for a single Mac, or use the optional `relaypointd` daemon to stay connected while your Mac sleeps and catch up from another device.
 
-## Features
+The macOS app uses SwiftUI and AppKit. A shared Rust engine handles IRC, TLS, authentication, and searchable SQLite history. The [Windows client](windows/README.md) is a WinUI 3 scaffold with Rust bindings. It still needs a Windows build and feature testing.
 
-- **Shared Rust Core (`core/`):**
-  - Full IRC & IRCv3 parser/serializer (`@tags`, tag escaping, UTF-8 with Latin-1 fallback, CTCP `ACTION`, mIRC format stripping, and a slash-command parser covering `/join`, `/part`, `/msg`, `/notice`, `/nick`, `/away`, `/topic`, `/me`, `/quit`, `/whois`, `/mode`, `/kick`, `/invite`, `/reply`, `/react`, `/redact`, `/raw`, `/clear`, `/help`).
-  - `CAP LS 302` negotiation (all 18 default capabilities including `sasl`, `message-tags`, `server-time`, `cap-notify`, `batch`, `chghost`, `setname`, `away-notify`, `account-notify`, `multi-prefix`, `echo-message`, `labeled-response`, `standard-replies`, `extended-join`, `invite-notify`, `account-tag`, `draft/chathistory`, `draft/message-redaction`), nested `batch` tracking, `labeled-response`, `005 ISUPPORT`, and `standard-replies` (`FAIL`/`WARN`/`NOTE`).
-  - **Authentication & Platform Credential Vaults:** Configurable auth strategies (`none`, `sasl`, `saslOrNickServ` default, `nickServ`), SASL `Auto` (`SCRAM-SHA-256` with automatic fallback to `PLAIN` on `908` / pre-challenge `904`), `PLAIN`, `EXTERNAL`, and RFC 5802/7677 `SCRAM-SHA-256` with server signature verification, nick fallback when SASL username is blank, optional registration `PASS`, and automatic `NickServ IDENTIFY` fallback on `001`. Secrets live outside SQLite in **macOS Keychain** (`Security.framework`), **Windows Credential Manager** (`advapi32.dll`), or **Linux Encrypted File Vault** (`ChaCha20-Poly1305`), with automatic snapshot & outgoing raw-log redaction.
-  - `rustls` (`ring`) TLS with native OS trust roots + `webpki-roots` fallback, optional PEM client cert auth (`SASL EXTERNAL`), and SHA-256 leaf certificate fingerprint inspection and pinning.
-  - SQLite WAL + FTS5 local history search (`LIKE` fallback), reactions (`+draft/react`), replies (`+reply`) with startup reply-preview hydration, redactions (`REDACT`), persisted user preferences & highlight keywords, persisted monotonic `last_read_ts` unread/mention tracking, and keyset-cursor scrollback pagination (`Load older messages`).
-- **Optional Remote Session Daemon (`relaypointd`):**
-  - Local standalone mode is the zero-setup default; optionally deploy `relaypointd` on Debian (via Docker Compose pulling multi-arch `ghcr.io/heliophane/relaypointd:latest` or native `systemd` / `.deb`) and connect over Tailscale (`wss://` via `tailscale serve` or Tailscale `ws://`/`wss://` with SHA-256 cert pinning).
-  - Multi-client active buffer tracking, monotonic delta replay on reconnect (without replaying stale notifications), optional auto-`AWAY` when all clients detach, `relaypointd import-db` local-to-daemon migration, and runtime **Local ↔ Remote** switching in Settings (`⌘,`) without losing your local database.
-- **Built-in Developer & Protocol Tools** *(collapsed by default; toggle with `⌥⌘I` in a drag-resizable floating drawer)*:
-  - **Raw IRC Console:** Per-server syntax-highlighted live wire log with `IN`/`OUT` badges, click-to-inspect IRCv3 `@tags` strip, `All`/`CAP`/`SASL`/`BATCH`/`Tags`/`In`/`Out` filters, text search, Pause/Resume, Copy All, Clear, raw line send, mock server line injection, redacted credentials, and on-demand streaming in Remote mode.
-  - **Connection & State Inspector:** Negotiated & rejected capabilities, searchable `005 ISUPPORT` tokens, active/completed batches, pending labels, TLS SHA-256 fingerprint (with Copy), RTT latency stats, throughput, reconnect state, `Auth Status`, `Account`, and `Credential Vault` backend.
-  - **Loopback Test Lab:** Built-in in-process IRCv3 duplex server (`Relaypoint Loopback Lab`) with 100/500/1,000 message burst stress tests, full IRCv3 feature showcase (`netjoin` batch, `CHGHOST`, `SETNAME`, `AWAY`, `ACCOUNT`, `CAP NEW`, `+reply`, `+draft/react`, `REDACT`, `standard-replies`), mention/DM simulation, and disconnect/reconnect testing.
-- **Native Desktop UX:**
-  - Classic **HexChat / XChat Aqua** 3-column IRC workspace with native macOS 26/27 **Liquid Glass** chrome (`NavigationSplitView`, `.inspector`, unified toolbar, `.ultraThinMaterial` fallback on macOS 14–15) and Windows 11 **Mica** (`BaseAlt`) scaffold parity.
-  - Native AppKit TextKit 1 (`NSTextView`) two-column transcript (`[HH:mm:ss]` + right-aligned colored nick/`*` gutter + 1pt vertical divider) with smooth multi-line text selection, `⌘C`/`⌘A`, inline find bar, clickable URLs, right-click actions (`Reply (+reply)`, `React 👍/🚀/❤️`, `Redact Message`, `Copy Message Text/Full Line/Message ID`), highlight shading, and **Load older messages** pagination with scroll-offset preservation.
-  - Editable channel **Topic & Classic Mode Bar (`T N S I P M K L`)** toggling live `+`/`-` `MODE` flags, `Edit / Auth…` server toolbar, and Quick Presets (`Libera.Chat`, `OFTC`, `Soju / ZNC Bouncer`, `Loopback Lab`).
-  - Top-anchored **User List** grouped by `multi-prefix` rank with colored status orbs and bottom quick-action grid (`Op`, `DeOp`, `Kick`, `Whois`, `Dialog`, `Copy`).
-  - Keyboard-first shortcuts (`⌘K` Quick Switcher, `⌘N` Add Server, `⌘F` History Search, `⌘,` Settings, `⌥⌘I` DevTools, `⌥⌘U` User List, `⌘1`–`⌘9` Channel Jump), Tab nick completion, `↑`/`↓` command history, persisted preferences (Light/Dark/System theme, `Monospace`/`System` transcript font, compact spacing, timestamp format, `JOIN`/`PART`/`QUIT` visibility, highlight keywords), remote status pill & reconnect banner, and bundle-safe native notifications.
+## Try it on macOS
 
-## Repository Structure (Monorepo)
+You'll need macOS 14 or later, Swift 6 with Apple's Command Line Tools or Xcode, and a current stable Rust toolchain with Cargo. From the repository root, run
 
-Client and server code intentionally share one Rust workspace so protocol types (`EngineCommand`, `EngineEvent`, `EngineSnapshot`, `RemoteQuery`) never drift and end-to-end client↔daemon tests run in a single `cargo test --workspace` pass. Docker builds use [`.dockerignore`](.dockerignore) and [`Dockerfile`](Dockerfile) to isolate build context to `Cargo.toml`, `Cargo.lock`, and `core/`.
-
-```text
-relaypoint/
-├── Cargo.toml                                  # Rust workspace root (6 crates)
-├── Cargo.lock                                  # Committed workspace lockfile (--locked builds)
-├── Dockerfile                                  # Multi-stage Debian build for relaypointd
-├── docker-compose.yml                          # Standalone Compose setup (+ optional Tailscale sidecar)
-├── .github/workflows/relaypointd-ghcr.yml      # Linux CI tests/clippy + multi-arch GHCR publish
-├── deploy/debian/
-│   ├── relaypointd.service                     # Hardened systemd unit (DynamicUser=yes)
-│   └── config.toml.example                     # Tailscale Serve / direct IP daemon config template
-├── scripts/
-│   ├── build-macos.sh                          # Build librelaypoint_ffi.a + sync header + Swift build
-│   ├── run-macos.sh                            # Build & launch macOS client (supports --smoke-test)
-│   ├── bundle-macos-app.sh                     # Package dist/Relaypoint.app
-│   └── build-debian.sh                         # Build release relaypointd (+ optional .deb via cargo-deb)
-├── core/
-│   ├── relaypoint-irc/                         # Pure IRC/IRCv3 parser, CAP 302, SASL, ISUPPORT, batch
-│   ├── relaypoint-storage/                     # SQLite WAL + FTS5 history & OS/file secret vaults
-│   ├── relaypoint-core/                        # Multi-server Tokio engine, TLS, Loopback Lab
-│   ├── relaypoint-remote/                      # WebSocket/TLS v1 transport & RemoteEngineClient
-│   ├── relaypoint-daemon/                      # Headless relaypointd binary (CLI, systemd/Docker)
-│   └── relaypoint-ffi/                         # Panic-safe C ABI (include/relaypoint.h)
-├── macos/                                      # Native Swift 6 macOS app (SwiftUI + AppKit) & tests
-├── windows/                                    # Native WinUI 3 (.NET 8) Mica scaffold & P/Invoke bindings
-└── docs/
-    ├── architecture.md                         # Threading, C ABI, remote protocol, and vault design
-    ├── remote-daemon.md                        # Debian/Docker + Tailscale deployment & DB migration guide
-    └── milestones.md                           # Completed milestones & upcoming roadmap
+```sh
+./scripts/run-macos.sh
 ```
 
-## Building & Running on macOS
+The script builds the Rust library and Swift app, then launches Relaypoint. On a fresh local profile, **Relaypoint Loopback Lab** connects automatically and joins **#relaypoint**. The lab runs inside the app, so you can try IRC without an account or a public network.
 
-**Prerequisites:** macOS 14+ (`MACOSX_DEPLOYMENT_TARGET=14.0`), Rust (`rustc`/`cargo`), and Apple Swift 6 toolchain (`swift` / Xcode Command Line Tools — full `Xcode.app` is not required).
+1. Select **#relaypoint** and send a message or try `/me waves`.
+2. Press **⌥⌘I** to open Protocol DevTools. In the Loopback Test Lab, choose **Emit IRCv3 Feature Showcase** to see how replies, reactions, and redactions appear in the transcript.
+3. Choose **Burst 100**, then press **⌘F** and search for `Burst` to find the generated messages in history.
 
-1. **Run all Rust unit & integration tests + Clippy:**
-   ```bash
-   cargo test --workspace --locked
-   cargo clippy --workspace --all-targets --locked -- -D warnings
-   ```
-2. **Build & launch the macOS client** *(opens directly into the connected `#relaypoint` Loopback Lab session)*:
-   ```bash
-   ./scripts/run-macos.sh
-   ```
-3. **Run the headless macOS smoke test (Loopback Lab + IRCv3 showcase + 250-message burst + FTS5):**
-   ```bash
-   ./scripts/run-macos.sh --smoke-test
-   ```
-4. **Run the macOS Swift Testing suite:**
-   ```bash
-   ./scripts/build-macos.sh
-   swift test --package-path macos
-   ```
-5. **Create a standalone `.app` bundle (for native notifications & Finder launch):**
-   ```bash
-   ./scripts/bundle-macos-app.sh --release
-   open dist/Relaypoint.app
-   ```
+### Connect to an IRC network
 
-**Connecting to a live network (e.g. Libera.Chat):** Select **Libera.Chat** in the sidebar (or press `⌘N` and pick a Quick Preset), click **Edit / Auth…**, enter your NickServ/account password (leave `Account / SASL Username` blank to use your nick), and click **Save & Connect**.
+Select **Libera.Chat** in the sidebar and click **Edit / Auth…**. Choose a nickname, review the channels to join, and configure authentication if you have an account. A blank SASL username uses your nickname. Click **Save & Connect**.
 
-## Optional Remote Daemon (`relaypointd`)
+For another network or a bouncer, press **⌘N**, choose a preset or enter the server details, then click **Add & Connect**. Use `/join #channel` to enter a channel and `/help` to see available commands.
 
-For 24/7 IRC connections and shared SQLite FTS5 history across devices, deploy `relaypointd` on a Debian host (pulling `ghcr.io/heliophane/relaypointd:latest` via Docker Compose or building/installing natively with `systemd`), expose it over Tailscale, and switch **Settings (`⌘,`) → Session Mode** to **Remote Server**. See the [Remote Daemon Guide](docs/remote-daemon.md) for setup, Tailscale Serve vs. direct IP binding, and `import-db` migration instructions.
+## Using the workspace
 
-## Windows Setup (WinUI 3)
+| Shortcut | Action |
+| --- | --- |
+| ⌘K | Switch networks or conversations |
+| ⇧⌘[ / ⇧⌘] | Move to the previous or next tab |
+| ⇧⌘W | Close the active channel or direct message |
+| ⌘F | Search saved history |
+| ⌥⌘S / ⌥⌘U | Toggle the sidebar or user list |
+| ⌥⌘I | Open or close Protocol DevTools |
+| ⌘, | Open Preferences |
 
-The `windows/` solution provides complete `.NET 8` `[LibraryImport]` P/Invoke bindings (including Remote Session and Windows Credential Manager support) alongside a 3-column WinUI 3 Mica UI scaffold maintained from macOS (not yet compiled/tested on a Windows host). See [windows/README.md](windows/README.md) for MSVC + .NET 8 + Windows App SDK build instructions and remaining UI parity items.
+- **Conversations.** Tabs show unread activity and mentions. Use the View menu to move the tab bar or toggle the topic and channel modes. Preferences lets you adjust colors, fonts, timestamps, and highlight keywords.
+- **Transcript.** Select text across messages, open links, or right-click a message to reply, react, or redact where the network supports it. **Load older messages** reads saved history from the active session's database.
+- **Connections.** Relaypoint supports TLS, certificate pinning, SASL, and NickServ fallback. The inspector shows authentication status, negotiated capabilities, and latency. The raw console lets you inspect IRC lines and message tags.
 
-## Documentation
+## Keep a session running with relaypointd
 
-- [Architecture Overview](docs/architecture.md)
-- [Remote Session Daemon (`relaypointd`)](docs/remote-daemon.md)
-- [Windows Setup & Parity Status](windows/README.md)
-- [Project Milestones & Roadmap](docs/milestones.md)
+In **Local** mode, the Mac owns the IRC connections and saves history in `~/Library/Application Support/Relaypoint/relaypoint.db`. Closing the app ends those connections. Live server passwords are stored in macOS Keychain.
+
+In **Remote** mode, the daemon owns the connections and database. Multiple clients can share the session. On reconnect, the client receives missed events or a fresh snapshot if the gap is too large.
+
+1. Follow the [daemon guide](docs/remote-daemon.md) to deploy on Debian with Docker Compose or systemd and configure Tailscale.
+2. On the Mac, open **Preferences → Remote Daemon**, select **Remote Server**, and enter the WebSocket URL ending in `/v1/ws` and the daemon token.
+3. Choose **Test Connection**, then **Apply & Switch to Remote**.
+
+Switching modes leaves your local database in place. To bring existing history to the daemon, follow the [database migration steps](docs/remote-daemon.md#migrating-your-existing-desktop-history-relaypointdb). Server passwords live outside the database and need to be entered again on the remote session.
+
+## Build and test
+
+Run the Rust workspace checks from the repository root.
+
+```sh
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+On macOS, the headless smoke test builds the app and exercises the loopback connection, IRCv3 negotiation, a 250-message burst, and history search using an in-memory database. This build also provides the Rust library for the Swift tests.
+
+```sh
+./scripts/run-macos.sh --smoke-test
+swift test --package-path macos
+```
+
+To create and launch a release app bundle, run
+
+```sh
+./scripts/bundle-macos-app.sh --release
+open dist/Relaypoint.app
+```
+
+## Project guides
+
+- [Architecture](docs/architecture.md) covers the Rust crates, native interfaces, storage, and remote protocol.
+- [Windows setup](windows/README.md) lists build prerequisites and remaining UI work.
+- [Milestones and roadmap](docs/milestones.md) tracks planned features.
+- [AGENTS.md](AGENTS.md) maps changes to source files and verification steps.
+
+Relaypoint is available under the [MIT License](LICENSE).
